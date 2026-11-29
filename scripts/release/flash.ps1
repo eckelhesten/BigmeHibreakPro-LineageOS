@@ -1,6 +1,8 @@
 ﻿# First install of LineageOS for Bigme Hibreak Pro (B/W EEA), from this folder's images.
-# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and stock firmware
-# Bigme_HiBreak_EEA_V1.0_20260312 (slot A or slot B; also works when switching LineageOS flavours).
+# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
+# firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
+# image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
+# phone's own stock version doesn't matter.
 #
 # Run from PowerShell in this folder:
 #   powershell -ExecutionPolicy Bypass -File .\flash.ps1
@@ -11,7 +13,8 @@
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
-$ExpectedVendorFp = "Bigme/HiBreak_EEA/Smartphone:12/SP1A.210812.016/1773045151:user/release-keys"
+# Product names from ro.vendor.build.fingerprint (Bigme/<product>/...) this package installs on.
+$SupportedProducts = @("HiBreak_EEA")
 $script:Flashing = $false
 
 function Write-Step([string]$Message) {
@@ -184,10 +187,20 @@ try {
             Fail "Unexpected hardware '$hw', expected 'mt6877' (Bigme HiBreak Pro)."
         }
 
-        $vfp = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.vendor.build.fingerprint")).Output
-        if ($vfp -ne $ExpectedVendorFp) {
-            Fail "Unexpected vendor firmware '$vfp'. This ROM requires the black-and-white EEA HiBreak Pro running stock Bigme_HiBreak_EEA_V1.0_20260312 (not Color, CN, or other versions)."
+        # The serial starts with the model code: B651 is the black-and-white HiBreak Pro.
+        $serial = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.serialno")).Output
+        if (-not $serial.StartsWith("B651")) {
+            Fail "Unexpected serial '$serial': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models."
         }
+
+        # Stock or LineageOS, the vendor fingerprint names the region: Bigme/<product>/...
+        $vfp = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.vendor.build.fingerprint")).Output
+        $parts = $vfp.Split("/")
+        $product = if ($parts.Length -ge 2) { $parts[1] } else { "" }
+        if ($SupportedProducts -notcontains $product) {
+            Fail "Unexpected firmware '$vfp': this ROM supports the $($SupportedProducts -join ', ') firmware of the black-and-white HiBreak Pro (any version), not '$product'."
+        }
+        $build = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.build.display.id")).Output
 
         $locked = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.flash.locked")).Output
         $vstate = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.vbmeta.device_state")).Output
@@ -200,7 +213,7 @@ try {
         if ($slot -ne "a" -and $slot -ne "b") {
             Fail "Unexpected active slot '$rawSlot'."
         }
-        Write-Host "phone ready over adb: Bigme HiBreak Pro (20260312 vendor), unlocked, slot $slot"
+        Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build), unlocked, slot $slot"
     } else {
         $slot = Get-FastbootSlot
         if ($slot -eq "") {
@@ -255,10 +268,11 @@ try {
             Invoke-Native fastboot @("snapshot-update", "cancel")
         }
 
-        Write-Step "Flashing system, system_ext, product (slot $slot)"
+        Write-Step "Flashing system, system_ext, product, vendor (slot $slot)"
         Invoke-Native fastboot @("flash", "system_$slot", "system.img")
         Invoke-Native fastboot @("flash", "system_ext_$slot", "system_ext.img")
         Invoke-Native fastboot @("flash", "product_$slot", "product.img")
+        Invoke-Native fastboot @("flash", "vendor_$slot", "vendor.img")
 
         Write-Step "Rebooting to the bootloader"
         Invoke-Native fastboot @("reboot", "bootloader")

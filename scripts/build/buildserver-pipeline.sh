@@ -105,7 +105,7 @@ for f in $HIBREAK_FLAVORS; do
   [ -n "$zip" ] || fail "no-zip-$f"
   d=/srv/dist/$f; mkdir -p "$d"
   cp "$zip" "$d/" || fail "dist-failed-$f"
-  for img in boot dtbo vbmeta vbmeta_system vbmeta_vendor system system_ext product super_empty; do
+  for img in boot dtbo vbmeta vbmeta_system vbmeta_vendor system system_ext product vendor super_empty; do
     [ -f "$P/$img.img" ] && { cp "$P/$img.img" "$d/" || fail "dist-failed-$f"; }
   done
   for l in build sepolicy-check release-check; do

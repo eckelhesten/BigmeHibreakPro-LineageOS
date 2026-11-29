@@ -1,0 +1,635 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sat, 28 Nov 2026 13:51:00 +0100
+Subject: [PATCH] e-ink: Power key to sleep screen and back without the waits
+
+Measured on 1.0.7 (2026-11-28, perfetto, KEYCODE_POWER): going to
+sleep the panel got the sleep screen 1.75 s after the key, waking up
+the first picture came after ~0.6 s.
+
+Going to sleep, SystemUI's unlocked screen-off waited 600 ms before it
+showed the always-on UI and then faded the keyguard in, so the sleep
+screen appeared ~0.7 s after the key and SurfaceFlinger's hold ran to
+its 1.5 s limit. Waking up, the status bar faded in for ~0.3 s, past
+the wake hold's 450 ms limit. Both ran at the floor clocks (little
+cores 500-740 MHz). From a powered-off display, the display controller
+switched the display on only after 22-45 ms of other work, and the
+composer then takes ~137 ms to power the pipeline up.
+
+- EinkSleepScreen has a window of its own (TYPE_SECURE_SYSTEM_OVERLAY,
+  title "EinkSleepScreen", above the navigation bar too). SurfaceFlinger
+  sees its layer (frameworks/native) and lets the panel go with the
+  first frame that shows it, or the first without it. If the window
+  can't be added, the view goes into the shade window as before.
+- EinkSleepTransition: KeyguardService posts the sleep screen's show
+  and hide at the front of the main thread's queue, first thing in
+  onStartedGoingToSleep / onStartedWakingUp. The sleep screen goes up
+  at once if the always-on display will show it (DozeParameters'
+  rule), not when dozing starts.
+- No SystemUI animations from going to sleep until
+  debug.sysui.eink_wake_anim_ms (600) after waking up: the animator
+  duration scale at 0 for the process (and AndroidX's own), the window
+  manager's scale back afterwards. debug.sysui.eink_transition_animations=1
+  keeps them.
+- DozeScreenState doesn't wait 4 s before DOZE (the same display state
+  as ON for this composer), so the display goes off ~3 s after going to
+  sleep instead of ~7 s. The AOD UI keeps its stock 600 ms delay: shown
+  at once, it expanded the shade into KEYGUARD before the screen-off
+  decision, so SystemUI gave screen-off back to the display controller
+  (its ColorFade composed a grey, then a black frame over the sleep
+  screen ~0.4-0.55 s after the key, screencaps) and CentralSurfaces
+  flipped the shade back to SHADE. Under the sleep screen's own window
+  its timing no longer matters.
+- PowerManagerService holds LAUNCH for debug.eink.transition_boost_ms
+  (500) when the default display starts waking up or going to sleep.
+- DisplayPowerState applies a display turning on (from OFF) at once
+  (debug.eink.display_on_early, default true).
+
+- The sleep screen shows only between going to sleep and waking up, and
+  only waking up hides it: dozing flips on both sides (going to sleep it
+  hid the sleep screen until the doze switch; waking up it showed it
+  again ~30 ms after the wake had hidden it, and its numerals went out
+  with the wake GC16).
+- Only waking up hides the sleep screen. Going to sleep, the AOD UI
+  shown at once made the shade flip KEYGUARD -> SHADE -> KEYGUARD and
+  dozing true -> false -> true; hiding on that false took the sleep
+  screen off the panel until the doze switch (a frame of the shade or
+  the app in between: the black flicker). Its window is still added
+  without INPUT_FEATURE_NO_INPUT_CHANNEL: on Android 16 addToDisplayAsUser
+  still returns a channel and the client proxy threw after the window
+  was added.
+
+Change-Id: I3c1b6f0e2d9a4b7c8e5f1a2b3c4d5e6f7a8b9c0d
+---
+ .../systemui/doze/DozeScreenState.java        |   6 +-
+ .../systemui/keyguard/KeyguardService.java    |   4 +
+ .../systemui/shade/EinkSleepScreen.java       | 183 ++++++++++++++----
+ .../systemui/shade/EinkSleepTransition.java   | 118 +++++++++++
+ .../server/display/DisplayPowerState.java     |  22 ++-
+ .../server/power/PowerManagerService.java     |  37 +++-
+ 6 files changed, 331 insertions(+), 39 deletions(-)
+ create mode 100644 packages/SystemUI/src/com/android/systemui/shade/EinkSleepTransition.java
+
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java b/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
+index 5414f640..ac204a15 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
+@@ -174,8 +174,12 @@ public class DozeScreenState implements DozeMachine.Part {
+             mPendingScreenState = screenState;
+ 
+             // Delay screen state transitions even longer while animations are running.
++            // E-ink (EinkDozeScreenOff): DOZE is the same display state as ON for this composer,
++            // and the sleep screen doesn't animate; the 4 s only kept the SoC awake (the
++            // display goes off off_ms after DOZE).
+             boolean shouldDelayTransitionEnteringDoze = newState == DOZE_AOD
+-                    && mParameters.shouldDelayDisplayDozeTransition() && !turningOn;
++                    && mParameters.shouldDelayDisplayDozeTransition() && !turningOn
++                    && mEinkScreenOff == null;
+ 
+             // Delay screen state transition longer if UDFPS is actively authenticating a fp
+             boolean shouldDelayTransitionForUDFPS = newState == DOZE_AOD
+diff --git a/packages/SystemUI/src/com/android/systemui/keyguard/KeyguardService.java b/packages/SystemUI/src/com/android/systemui/keyguard/KeyguardService.java
+index da616bdd..844566cf 100644
+--- a/packages/SystemUI/src/com/android/systemui/keyguard/KeyguardService.java
++++ b/packages/SystemUI/src/com/android/systemui/keyguard/KeyguardService.java
+@@ -506,6 +506,8 @@ public class KeyguardService extends Service {
+         public void onStartedGoingToSleep(@PowerManager.GoToSleepReason int pmSleepReason) {
+             trace("onStartedGoingToSleep pmSleepReason=" + pmSleepReason);
+             checkPermission();
++            // E-ink: the sleep screen up and SystemUI's animations off before anything else.
++            com.android.systemui.shade.EinkSleepTransition.post(true);
+             mKeyguardViewMediator.onStartedGoingToSleep(
+                     WindowManagerPolicyConstants.translateSleepReasonToOffReason(pmSleepReason));
+             mPowerInteractor.onStartedGoingToSleep(pmSleepReason);
+@@ -536,6 +538,8 @@ public class KeyguardService extends Service {
+                     + " powerButtonLaunchGestureTriggered=" + powerButtonLaunchGestureTriggered);
+             Trace.beginSection("KeyguardService.mBinder#onStartedWakingUp");
+             checkPermission();
++            // E-ink: the sleep screen away before anything else.
++            com.android.systemui.shade.EinkSleepTransition.post(false);
+             mKeyguardViewMediator.onStartedWakingUp(pmWakeReason,
+                     powerButtonLaunchGestureTriggered);
+             mPowerInteractor.onStartedWakingUp(pmWakeReason, powerButtonLaunchGestureTriggered);
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+index 3a9574b2..388e9d5a 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+@@ -13,12 +13,18 @@ import android.content.res.Configuration;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.Paint;
++import android.graphics.PixelFormat;
+ import android.graphics.PorterDuff;
+ import android.graphics.Rect;
+ import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+ import android.graphics.drawable.Icon;
++import android.hardware.display.AmbientDisplayConfiguration;
++import android.hardware.display.DisplayManager;
+ import android.os.BatteryManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.PowerManager;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+ import android.provider.Settings;
+@@ -29,8 +35,10 @@ import android.text.TextUtils;
+ import android.text.format.DateFormat;
+ import android.text.format.DateUtils;
+ import android.util.Log;
++import android.view.Display;
+ import android.view.View;
+ import android.view.ViewGroup;
++import android.view.WindowManager;
+ 
+ import com.android.systemui.doze.EinkDozeScreenOff;
+ import com.android.systemui.plugins.statusbar.StatusBarStateController;
+@@ -62,14 +70,15 @@ import java.util.Set;
+ /**
+  * E-ink sleep screen (debug.sysui.eink_palette): what the panel shows while the phone sleeps.
+  *
+- * An e-ink panel keeps its picture without power, so "screen off" is a picture too. This view
+- * covers the whole notification shade window while the phone dozes (always-on display): the
+- * time in large numerals, the date, the icons of waiting notifications and the battery level,
+- * black on white (white on black in the dark theme). Nothing animates: it appears complete when
+- * dozing starts, is redrawn once a minute from the doze time tick, and disappears when dozing
+- * ends. SurfaceFlinger (frameworks/native EinkMotion) holds the panel while the keyguard
+- * rearranges itself underneath, so the panel goes from the app straight to this screen in one
+- * clean refresh.
++ * An e-ink panel keeps its picture without power, so "screen off" is a picture too. This view,
++ * in a window of its own above all others, covers the screen while the phone dozes (always-on
++ * display): the time in large numerals, the date, the icons of waiting notifications and the
++ * battery level, black on white (white on black in the dark theme). Nothing animates: it appears
++ * complete as soon as the phone starts going to sleep, is redrawn once a minute from the doze
++ * time tick, and disappears as soon as the phone starts waking up. SurfaceFlinger
++ * (frameworks/native EinkMotion) holds the panel from the Power key until the frame with this
++ * window (going to sleep: one clean refresh) or the first frame without it (waking up), whatever
++ * the keyguard and the shade do underneath.
+  *
+  * Tuning without a build (read when the screen appears), debug.sysui.eink_sleep.*:
+  * weight (font weight of the numerals, 500), size (numeral height as a share of the screen
+@@ -97,6 +106,8 @@ import java.util.Set;
+  */
+ public final class EinkSleepScreen extends View implements StatusBarStateController.StateListener {
+     private static final String TAG = "EinkSleepScreen";
++    /** The window's title, and so its layer's name in SurfaceFlinger (EinkMotion looks for it). */
++    public static final String WINDOW_TITLE = "EinkSleepScreen";
+     public static final boolean ENABLED =
+             SystemProperties.getBoolean("debug.sysui.eink_palette", false)
+                     && SystemProperties.getBoolean("debug.sysui.eink_sleep", true);
+@@ -109,6 +120,13 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private static final long WEATHER_MAX_AGE = 12 * DateUtils.HOUR_IN_MILLIS;
+ 
+     private static EinkSleepScreen sInstance;
++    /**
++     * Between startedGoingToSleep and startedWakingUp (main thread). Only waking up hides the
++     * sleep screen: on 1.0.8 build 2 the shade flipped KEYGUARD -> SHADE -> KEYGUARD and dozing
++     * true -> false -> true while going to sleep (the AOD UI then came at once), and hiding on
++     * that false took the sleep screen off the panel until the doze switch (webcam).
++     */
++    private static boolean sAsleep;
+     private static boolean sPipelineAttached;
+     private static List<PipelineEntry> sLastEntries;
+ 
+@@ -127,6 +145,7 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     }
+ 
+     private final StatusBarStateController mStateController;
++    private AmbientDisplayConfiguration mAmbientConfig;
+     private final NotificationStackScrollLayoutController mNotifications;
+     private final Paint mTimePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+     private final Paint mTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+@@ -164,17 +183,89 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private long mEventEnd;
+     private boolean mEventAllDay;
+ 
+-    /** Adds the (hidden) sleep screen on top of the shade window's content. */
++    /**
++     * Adds the (hidden) sleep screen in a window of its own, above every other window (also the
++     * navigation bar). Its layer is how SurfaceFlinger (frameworks/native EinkMotion) knows the
++     * sleep screen is on the panel: going to sleep, the panel is let go with the first frame that
++     * shows it; waking up, with the first frame without it. Hidden, the window has no surface and
++     * costs nothing.
++     */
+     public static void attach(ViewGroup root, StatusBarStateController stateController,
+             NotificationStackScrollLayoutController notifications) {
+         if (!ENABLED || sInstance != null) return;
+-        EinkSleepScreen view = new EinkSleepScreen(root.getContext(), stateController, notifications);
+-        // Before addView: on an attached root it calls onAttachedToWindow at once.
++        // A context for this window type on the default display (the shade's context is a
++        // window context for the shade's own type).
++        final Context base = root.getContext();
++        Context windowContext = null;
++        try {
++            final Display display = base.getSystemService(DisplayManager.class)
++                    .getDisplay(Display.DEFAULT_DISPLAY);
++            windowContext = base.createDisplayContext(display).createWindowContext(
++                    WindowManager.LayoutParams.TYPE_SECURE_SYSTEM_OVERLAY, null);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "no window context", e);
++        }
++        final boolean ownWindow = windowContext != null;
++        final Context context = ownWindow ? windowContext : base;
++        EinkSleepScreen view = new EinkSleepScreen(context, stateController, notifications);
++        // Before addView: on attaching, onAttachedToWindow would register a second time.
+         sInstance = view;
++        // SystemUI started while the phone sleeps: the sleep screen may show with the next doze.
++        final PowerManager pm = base.getSystemService(PowerManager.class);
++        sAsleep = pm != null && !pm.isInteractive();
+         stateController.addCallback(view);
+-        root.addView(view, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+-                ViewGroup.LayoutParams.MATCH_PARENT));
+-        if (stateController.isDozing()) view.onDozingChanged(true);
++        final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
++                WindowManager.LayoutParams.TYPE_SECURE_SYSTEM_OVERLAY,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
++                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
++                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
++                PixelFormat.OPAQUE);
++        // SurfaceFlinger looks for the layer "EinkSleepScreen#<id>".
++        lp.setTitle(WINDOW_TITLE);
++        lp.setFitInsetsTypes(0);
++        lp.layoutInDisplayCutoutMode =
++                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
++        lp.privateFlags |= WindowManager.LayoutParams.SYSTEM_FLAG_SHOW_FOR_ALL_USERS;
++        // Taps go to the shade below (FLAG_NOT_TOUCHABLE), as when the sleep screen was part of
++        // it. Not INPUT_FEATURE_NO_INPUT_CHANNEL: on Android 16 addToDisplayAsUser still returns a
++        // channel, the client proxy has none to read it into and throws after the window manager
++        // has added the window (an empty window, the sleep screen back in the shade; 1.0.8 build 1).
++        // Appears and goes at once: no window animation.
++        lp.windowAnimations = 0;
++        // On the main thread (the view's thread from then on). If the window can't be added,
++        // the sleep screen covers the shade window's content instead, as before 2026-11-28
++        // (SurfaceFlinger then holds the panel by its older rules).
++        new Handler(Looper.getMainLooper()).post(() -> {
++            try {
++                if (!ownWindow) throw new IllegalStateException("no window context");
++                context.getSystemService(WindowManager.class).addView(view, lp);
++            } catch (RuntimeException e) {
++                Log.w(TAG, "no window of its own, in the shade instead", e);
++                view.setTranslationZ(10000f);
++                root.addView(view, new ViewGroup.LayoutParams(
++                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++            }
++            if (stateController.isDozing()) view.onDozingChanged(true);
++        });
++    }
++
++    /**
++     * The phone starts going to sleep (main thread, ahead of the keyguard's own handling): the
++     * sleep screen goes up at once if the always-on display will show it, instead of when dozing
++     * starts (0.2 s later once the doze service is up, 0.7 s after an unlocked screen-off).
++     */
++    public static void startedGoingToSleep() {
++        sAsleep = true;
++        if (sInstance != null && sInstance.alwaysOnWillRun()) sInstance.show();
++    }
++
++    /** The phone starts waking up (main thread): the sleep screen goes away at once. */
++    public static void startedWakingUp() {
++        sAsleep = false;
++        if (sInstance != null) sInstance.hide();
+     }
+ 
+     /** The doze time tick (once a minute, with the CPU awake for it). */
+@@ -240,14 +331,21 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         mNotifications = notifs;
+         setVisibility(GONE);
+         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+-        // Above everything else in the window, whatever is added later.
+-        setTranslationZ(10000f);
++    }
++
++    /** As DozeParameters.getAlwaysOn(): the always-on display is on, not off for battery saver. */
++    private boolean alwaysOnWillRun() {
++        if (mAmbientConfig == null) mAmbientConfig = new AmbientDisplayConfiguration(mContext);
++        if (!mAmbientConfig.alwaysOnEnabled(UserHandle.USER_CURRENT)) return false;
++        final PowerManager pm = mContext.getSystemService(PowerManager.class);
++        return pm == null
++                || !pm.getPowerSaveState(PowerManager.ServiceType.AOD).batterySaverEnabled;
+     }
+ 
+     @Override
+     protected void onAttachedToWindow() {
+         super.onAttachedToWindow();
+-        // Attached again after onDetachedFromWindow (the shade window was re-added): listen and
++        // Attached again after onDetachedFromWindow (the window was re-added): listen and
+         // take the time tick again, or the sleep screen would never show until SystemUI restarts.
+         if (sInstance == null) {
+             sInstance = this;
+@@ -265,28 +363,43 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+ 
+     @Override
+     public void onDozingChanged(boolean isDozing) {
++        // Only between going to sleep and waking up: dozing flips on both sides of a wake too
++        // (true again ~30 ms after startedWakingUp had hidden it; 1.0.8 build 5, perfetto), and
++        // the sleep screen drawn into the first frames awake reached the panel with the wake's
++        // GC16, its numerals cleared by the next update.
+         if (isDozing) {
+-            mWeight = SystemProperties.getInt("debug.sysui.eink_sleep.weight", 500);
+-            mSize = SystemProperties.getInt("debug.sysui.eink_sleep.size", 52) / 100f;
+-            mShowIcons = SystemProperties.getBoolean("debug.sysui.eink_sleep.icons", true);
+-            mShowBattery = SystemProperties.getBoolean("debug.sysui.eink_sleep.battery", true);
+-            mFooterSize = SystemProperties.getInt("debug.sysui.eink_sleep.footer_size", 46)
+-                    / 1000f;
+-            mFooterLeading = SystemProperties.getInt("debug.sysui.eink_sleep.footer_leading", 64)
+-                    / 1000f;
+-            mFooterIcon = SystemProperties.getInt("debug.sysui.eink_sleep.footer_icon", 135)
+-                    / 100f;
+-            bringToFront();
+-            setVisibility(VISIBLE);
+-            refresh();
+-        } else {
+-            setVisibility(GONE);
+-            mIcons.clear();
+-            mIconSpecs.clear();
+-            mWantedSpecs.clear();
++            if (sAsleep) show();
++        } else if (!sAsleep) {
++            hide();
+         }
+     }
+ 
++    private void show() {
++        // Already up since the phone started going to sleep: no second frame (each one is a
++        // panel update).
++        if (getVisibility() == VISIBLE) return;
++        mWeight = SystemProperties.getInt("debug.sysui.eink_sleep.weight", 500);
++        mSize = SystemProperties.getInt("debug.sysui.eink_sleep.size", 52) / 100f;
++        mShowIcons = SystemProperties.getBoolean("debug.sysui.eink_sleep.icons", true);
++        mShowBattery = SystemProperties.getBoolean("debug.sysui.eink_sleep.battery", true);
++        mFooterSize = SystemProperties.getInt("debug.sysui.eink_sleep.footer_size", 46)
++                / 1000f;
++        mFooterLeading = SystemProperties.getInt("debug.sysui.eink_sleep.footer_leading", 64)
++                / 1000f;
++        mFooterIcon = SystemProperties.getInt("debug.sysui.eink_sleep.footer_icon", 135)
++                / 100f;
++        setVisibility(VISIBLE);
++        refresh();
++    }
++
++    private void hide() {
++        if (getVisibility() == GONE) return;
++        setVisibility(GONE);
++        mIcons.clear();
++        mIconSpecs.clear();
++        mWantedSpecs.clear();
++    }
++
+     @Override
+     public void onPulsingChanged(boolean pulsing) {
+         // Notifications update directly from the pipeline; keep this as a fallback only if icons
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepTransition.java b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepTransition.java
+new file mode 100644
+index 00000000..0fb7591e
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepTransition.java
+@@ -0,0 +1,118 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.systemui.shade;
++
++import android.animation.ValueAnimator;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemProperties;
++import android.util.Log;
++
++/**
++ * E-ink (HiBreak Pro): the Power key as fast as the panel allows.
++ *
++ * Going to sleep and waking up, SurfaceFlinger (frameworks/native EinkMotion) holds the panel and
++ * shows the finished screen in one update. Measured on 1.0.7 (2026-11-28, perfetto): going to
++ * sleep that update came 1.75 s after the key (SystemUI's unlocked screen-off waits 600 ms before
++ * it shows the always-on UI, then fades in the keyguard; the hold never saw a still screen and
++ * ran to its 1.5 s limit), waking up after ~0.6 s (the status bar fades in for ~0.3 s, past the
++ * hold's 450 ms limit). Two things here:
++ *
++ * - The sleep screen (EinkSleepScreen) goes up as soon as SystemUI hears that the phone is going
++ *   to sleep, and away as soon as it is waking up: posted at the front of the main thread's
++ *   queue from KeyguardService's binder thread, ahead of the keyguard's own handling of the same
++ *   call, which reached the main thread after ~25-50 ms of other work.
++ * - No SystemUI animations from going to sleep until debug.sysui.eink_wake_anim_ms (600) after
++ *   waking up: the light reveal, the AOD fade-in, the clock's doze animation, the status bar and
++ *   navigation bar fading back in. On the panel they were never seen (it is held meanwhile); they
++ *   only kept the hold waiting. As the animator duration scale at 0 for this process: animations
++ *   that run jump to their end, new ones end at once; afterwards the window manager's scale is
++ *   back. AndroidX's animators have a scale of their own (see SystemUIApplicationImpl). Off with
++ *   debug.sysui.eink_transition_animations=1; SystemUI without any animations
++ *   (debug.sysui.eink_animations=0) leaves the scale at 0 anyway.
++ */
++public final class EinkSleepTransition {
++    private static final String TAG = "EinkSleepTransition";
++
++    private static final Handler sMain = new Handler(Looper.getMainLooper());
++    private static boolean sStopped;            // the scale is 0 on our account
++    private static float sRestoreScale = 1f;    // the window manager's scale, to put back
++    // Held here: ValueAnimator keeps its listeners as weak references.
++    private static ValueAnimator.DurationScaleChangeListener sListener;
++    private static final Runnable sRestore = EinkSleepTransition::restoreAnimations;
++
++    private EinkSleepTransition() {}
++
++    /**
++     * From KeyguardService (a binder thread), first thing: the phone starts going to sleep (true)
++     * or waking up (false).
++     */
++    public static void post(boolean goingToSleep) {
++        if (!EinkSleepScreen.ENABLED) return;
++        sMain.postAtFrontOfQueue(goingToSleep
++                ? EinkSleepTransition::startedGoingToSleep
++                : EinkSleepTransition::startedWakingUp);
++    }
++
++    private static void startedGoingToSleep() {
++        stopAnimations();
++        EinkSleepScreen.startedGoingToSleep();
++    }
++
++    private static void startedWakingUp() {
++        EinkSleepScreen.startedWakingUp();
++        if (sStopped) {
++            sMain.removeCallbacks(sRestore);
++            sMain.postDelayed(sRestore,
++                    Math.max(0, SystemProperties.getInt("debug.sysui.eink_wake_anim_ms", 600)));
++        }
++    }
++
++    private static void stopAnimations() {
++        sMain.removeCallbacks(sRestore);
++        if (sStopped) return;
++        if (SystemProperties.getBoolean("debug.sysui.eink_transition_animations", false)
++                || !SystemProperties.getBoolean("debug.sysui.eink_animations", true)) {
++            return;
++        }
++        sRestoreScale = ValueAnimator.getDurationScale();
++        if (sListener == null) {
++            // The window manager sets the scale whenever the global setting changes: that is the
++            // one to put back, and 0 again until then. Posted: from inside the listener, the 0
++            // would reach the listeners after this one first and the new scale last.
++            sListener = scale -> {
++                if (!sStopped || scale == 0f) return;
++                sRestoreScale = scale;
++                sMain.post(() -> {
++                    if (sStopped) ValueAnimator.setDurationScale(0f);
++                });
++            };
++        }
++        sStopped = true;
++        ValueAnimator.registerDurationScaleChangeListener(sListener);
++        ValueAnimator.setDurationScale(0f);
++        setAndroidXScale(0f);
++    }
++
++    private static void restoreAnimations() {
++        if (!sStopped) return;
++        sStopped = false;
++        ValueAnimator.unregisterDurationScaleChangeListener(sListener);
++        ValueAnimator.setDurationScale(sRestoreScale);
++        setAndroidXScale(1f);
++    }
++
++    private static void setAndroidXScale(float scale) {
++        try {
++            final java.lang.reflect.Method setScale = androidx.core.animation.ValueAnimator.class
++                    .getDeclaredMethod("setDurationScale", float.class);
++            setScale.setAccessible(true);
++            setScale.invoke(null, scale);
++        } catch (ReflectiveOperationException | RuntimeException e) {
++            Log.w(TAG, "AndroidX animators keep their durations", e);
++        }
++    }
++}
+diff --git a/services/core/java/com/android/server/display/DisplayPowerState.java b/services/core/java/com/android/server/display/DisplayPowerState.java
+index 2fbb114c..6b6f4887 100644
+--- a/services/core/java/com/android/server/display/DisplayPowerState.java
++++ b/services/core/java/com/android/server/display/DisplayPowerState.java
+@@ -20,6 +20,7 @@ import android.content.Context;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.PowerManager;
++import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.util.FloatProperty;
+ import android.util.Slog;
+@@ -58,6 +59,15 @@ final class DisplayPowerState {
+     private static final boolean DEBUG = DebugUtils.isDebuggable(TAG);
+     private static String COUNTER_COLOR_FADE = "ColorFadeLevel";
+ 
++    /**
++     * E-ink (HiBreak Pro, debug.sf.eink_motion): a display that turns on (from OFF) is switched on
++     * at once, not after the rest of the display controller's update (posted to this thread, it
++     * waited 22-45 ms for the light sensor, the brightness and the rest; measured 2026-11-28).
++     * The composer then needs ~137 ms to power the panel's display pipeline up, and nothing is
++     * shown before that. debug.eink.display_on_early=false: as before.
++     */
++    private static final boolean EINK = SystemProperties.getBoolean("debug.sf.eink_motion", false);
++
+     private final Handler mHandler;
+     private final Choreographer mChoreographer;
+     private final DisplayBlanker mBlanker;
+@@ -166,9 +176,19 @@ final class DisplayPowerState {
+                         "setScreenState: state=" + Display.stateToString(state)
+                         + "; reason=" + Display.stateReasonToString(reason));
+             }
++            final boolean turningOn = EINK && mScreenState == Display.STATE_OFF
++                    && state != Display.STATE_OFF && state != Display.STATE_UNKNOWN
++                    && SystemProperties.getBoolean("debug.eink.display_on_early", true);
+             mScreenState = state;
+             mScreenReady = false;
+-            scheduleScreenUpdate();
++            if (turningOn) {
++                // The brightness follows with the update the controller posts afterwards.
++                mHandler.removeCallbacks(mScreenUpdateRunnable);
++                mScreenUpdatePending = true;
++                mScreenUpdateRunnable.run();
++            } else {
++                scheduleScreenUpdate();
++            }
+         }
+     }
+ 
+diff --git a/services/core/java/com/android/server/power/PowerManagerService.java b/services/core/java/com/android/server/power/PowerManagerService.java
+index 15229c4a..dcc2a38e 100644
+--- a/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -362,6 +362,7 @@ public final class PowerManagerService extends SystemService
+      */
+     private static final String PROP_TOUCH_BOOST_MS = "debug.eink.touch_boost_ms";
+     private static final String PROP_TOUCH_BOOST_MAX_MS = "debug.eink.touch_boost_max_ms";
++    private static final String PROP_TRANSITION_BOOST_MS = "debug.eink.transition_boost_ms";
+     private final Object mTouchBoostLock = new Object();
+     /** What callers of setPowerMode last asked for LAUNCH. */
+     @GuardedBy("mTouchBoostLock")
+@@ -2478,8 +2479,11 @@ public final class PowerManagerService extends SystemService
+                 || hasWakeLockKeepingGroupAsleep(powerGroup.getWakeLockSummaryLocked())) {
+             return;
+         }
++        final boolean boost = powerGroup.getGroupId() == Display.DEFAULT_DISPLAY_GROUP
++                && powerGroup.getWakefulnessLocked() != WAKEFULNESS_AWAKE;
+         powerGroup.wakeUpLocked(eventTime, reason, details, uid, opPackageName, opUid,
+                 LatencyTracker.getInstance(mContext));
++        if (boost) transitionBoost();
+     }
+ 
+     @VisibleForTesting
+@@ -2549,7 +2553,10 @@ public final class PowerManagerService extends SystemService
+             return false;
+         }
+ 
+-        return powerGroup.dozeLocked(eventTime, uid, reason, allowSleepToDozeTransition);
++        final boolean dozing =
++                powerGroup.dozeLocked(eventTime, uid, reason, allowSleepToDozeTransition);
++        if (dozing) transitionBoost();
++        return dozing;
+     }
+ 
+     @GuardedBy("mLock")
+@@ -2564,7 +2571,9 @@ public final class PowerManagerService extends SystemService
+             return false;
+         }
+ 
+-        return powerGroup.sleepLocked(eventTime, uid, reason);
++        final boolean asleep = powerGroup.sleepLocked(eventTime, uid, reason);
++        if (asleep && powerGroup.getGroupId() == Display.DEFAULT_DISPLAY_GROUP) transitionBoost();
++        return asleep;
+     }
+ 
+     @VisibleForTesting
+@@ -5103,6 +5112,30 @@ public final class PowerManagerService extends SystemService
+         }
+     }
+ 
++    /**
++     * E-ink (debug.sf.eink_motion): the default display starts waking up or going to sleep
++     * (mLock held, at the change): LAUNCH for debug.eink.transition_boost_ms (default 500, 0 =
++     * off), as a touch boost that nothing extends. Measured on the HiBreak Pro (2026-11-28): both
++     * ran on the little cores at 500-740 MHz, SystemUI's ~150 ms of wake-up work and the sleep
++     * screen's first frame included, while the panel waited for them. Called here and not
++     * posted: the power manager's handler runs the display controller's ~45 ms update first.
++     */
++    private void transitionBoost() {
++        if (!SystemProperties.getBoolean("debug.sf.eink_motion", false)) return;
++        final int ms = SystemProperties.getInt(PROP_TRANSITION_BOOST_MS, 500);
++        if (ms <= 0) return;
++        final boolean disabled = isLaunchBoostDisabled();
++        synchronized (mTouchBoostLock) {
++            final long now = mClock.uptimeMillis();
++            final long until = now + ms;
++            if (until <= mTouchBoostUntil) return;
++            mTouchBoostUntil = until;
++            sendLaunchModeLocked(false, disabled);
++            mHandler.removeCallbacks(mTouchBoostExpired);
++            mHandler.postDelayed(mTouchBoostExpired, until - now + 1);
++        }
++    }
++
+     private void setTouchBoostInternal(boolean down) {
+         final int tailMs = SystemProperties.getInt(PROP_TOUCH_BOOST_MS, 0);
+         final boolean disabled = isLaunchBoostDisabled();

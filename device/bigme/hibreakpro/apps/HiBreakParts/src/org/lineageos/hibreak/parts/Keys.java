@@ -57,7 +57,9 @@ final class Keys {
     // without crushing dark tones), for every temperature until a warm band is measured.
     static final String DEFAULT_FAST_MAPS = "100:0,2,3,5,6,6,7,8,9,9,10,10,11,11,12,15:135";
     static final String DEFAULT_KEY_F1 = "eink_refresh";
-    static final String DEFAULT_KEY_F2 = "eink_mode";
+    // Ring/vibrate, not the Reading profile: people switched to Reading by accident and didn't
+    // know why the screen behaved differently (2026-11-28).
+    static final String DEFAULT_KEY_F2 = "ringer";
 
     private Keys() {}
 }

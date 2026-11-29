@@ -6,7 +6,7 @@ Clean Android without Bigme's bloatware and questionable software, with a custom
 
 - Google Play, microG, or vanilla (no Google).
 - Two e-ink profiles: **Default** for everyday use and **Reading** for books. E-reader apps switch to Reading automatically.
-- Front light with warmth and auto-brightness, sleep screen (clock, optional weather, next calendar event), Quick Settings tiles, and remappable side keys.
+- Front light with warmth and auto-brightness, sleep screen (clock, optional weather, next calendar event), Quick Settings tiles, and remappable side keys (by default: refresh the screen, ring/vibrate).
 
 *Disclaimer: Flash at your own risk. Installing this wipes your phone. I am not responsible if you brick your device or if it causes thermonuclear war.*
 
@@ -22,7 +22,7 @@ Switching flavours later requires a wipe.
 
 ### Requirements
 
-- Black-and-white EEA HiBreak Pro on stock firmware **`Bigme_HiBreak_EEA_V1.0_20260312`**. Color, CN, and other firmware versions are not supported (the flash script checks this before touching anything).
+- Black-and-white EEA HiBreak Pro (`B651`), on any stock firmware version: the install package brings its own vendor image, the one from `Bigme_HiBreak_EEA_V1.0_20260312`. Other regions (NO_EEA, CN) and the Color model are not supported yet (the flash script checks this before touching anything).
 - [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb` and `fastboot`) and a good USB cable plugged straight into a rear port. Avoid hubs and front panel ports.
 - **Back up everything.** Unlocking and flashing both wipe the phone. If you want a way back to stock later, dump your partitions first with [mtkclient](https://github.com/bkerler/mtkclient).
 
@@ -51,7 +51,7 @@ Skip this if your bootloader is already unlocked.
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\flash.ps1
      ```
-3. Type `YES` when asked. The script checks the hashes, firmware version, and unlock state, then flashes all partitions, wipes data, and reboots. Manual commands are in `INSTALL.txt` if you prefer doing it yourself.
+3. Type `YES` when asked. The script checks the hashes, model, region, and unlock state, then flashes all partitions, wipes data, and reboots. Manual commands are in `INSTALL.txt` if you prefer doing it yourself.
 4. Wait a few minutes for the first boot.
 
 > [!NOTE]

@@ -13,10 +13,14 @@ import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.input.InputManager;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.UserHandle;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
@@ -32,8 +36,8 @@ import com.android.internal.os.DeviceKeyHandler;
  * by PhoneWindowManager through LineageOS's config_deviceKeyHandlerLibs/Classes (overlay
  * LineageSdkHiBreakPro). Runs without the app's resources.
  *
- * Actions (Settings.System hibreak_key_f1 / hibreak_key_f2): none, eink_refresh, eink_mode,
- * frontlight, flashlight, screenshot, camera, notifications, app:<package>.
+ * Actions (Settings.System hibreak_key_f1 / hibreak_key_f2): none, eink_refresh, ringer,
+ * eink_mode, frontlight, flashlight, screenshot, camera, notifications, app:<package>.
  */
 public class KeyHandler implements DeviceKeyHandler {
     private static final String TAG = "HiBreakKeyHandler";
@@ -42,6 +46,7 @@ public class KeyHandler implements DeviceKeyHandler {
     private static final String KEYPAD_NAME = "mtk-kpd";
     private static final int DEVICE_UNKNOWN = Integer.MIN_VALUE;
     private static final int MAX_TORCH_RETRIES = 6;
+    private static final long RINGER_BUZZ_MS = 150;
 
     private final Context mContext;
     private final Handler mHandler = BackgroundThread.getHandler();
@@ -157,6 +162,9 @@ public class KeyHandler implements DeviceKeyHandler {
                     // to the app first. The setting stays for the shell and the bench.
                     if (interactive) Eink.fullRefresh();
                     break;
+                case "ringer":
+                    toggleRinger(interactive);
+                    break;
                 case "eink_mode":
                     if (interactive) {
                         // Device-wide, like the refresh request: EinkPolicy and FrontLightController
@@ -202,6 +210,32 @@ public class KeyHandler implements DeviceKeyHandler {
             }
         } catch (RuntimeException e) {
             Log.w(TAG, "action " + action + " failed", e);
+        }
+    }
+
+    /**
+     * Ring <-> vibrate, like the iPhone's switch; works with the screen off too. Silent (from
+     * the volume panel) counts as not ringing, so the key turns the ringer back on. A buzz says
+     * "vibrate" without looking; with the screen on the volume panel shows the new state.
+     */
+    private void toggleRinger(boolean interactive) {
+        AudioManager am = mContext.getSystemService(AudioManager.class);
+        if (am == null) return;
+        boolean toVibrate = am.getRingerModeInternal() == AudioManager.RINGER_MODE_NORMAL;
+        am.setRingerModeInternal(toVibrate
+                ? AudioManager.RINGER_MODE_VIBRATE : AudioManager.RINGER_MODE_NORMAL);
+        if (toVibrate) {
+            Vibrator vibrator = mContext.getSystemService(Vibrator.class);
+            if (vibrator != null && vibrator.hasVibrator()) {
+                vibrator.vibrate(VibrationEffect.createOneShot(RINGER_BUZZ_MS,
+                        VibrationEffect.DEFAULT_AMPLITUDE),
+                        VibrationAttributes.createForUsage(
+                                VibrationAttributes.USAGE_PHYSICAL_EMULATION));
+            }
+        }
+        if (interactive) {
+            am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_SAME,
+                    AudioManager.FLAG_SHOW_UI);
         }
     }
 

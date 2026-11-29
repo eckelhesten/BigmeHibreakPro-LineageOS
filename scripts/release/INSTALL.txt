@@ -10,8 +10,9 @@ Before you start:
      and confirm with Volume Up. This wipes the phone too.
   2. Set Android up again (skip everything), turn on USB debugging, and connect the phone
      using a known-good USB cable directly to a rear port on your computer (avoid hubs/front ports).
-  3. The phone must be the black-and-white EEA HiBreak Pro running stock firmware
-     Bigme_HiBreak_EEA_V1.0_20260312 (either slot A or slot B works).
+  3. The phone must be the black-and-white EEA HiBreak Pro (B651) on any stock firmware version
+     (either slot A or slot B works). The package brings its own vendor image, the stock one
+     from Bigme_HiBreak_EEA_V1.0_20260312.
   4. Install the Android platform tools (adb, fastboot).
 
 Install, on macOS or Linux:
@@ -20,7 +21,7 @@ Install, on macOS or Linux:
 Install, on Windows (PowerShell):
   powershell -ExecutionPolicy Bypass -File .\flash.ps1
 
-  Both scripts verify checksums, device/vendor version, and unlocked state, ask you to type YES,
+  Both scripts verify checksums, the model and region, and the unlocked state, ask you to type YES,
   flash LineageOS recovery + all partitions onto your active slot, wipe data/metadata, and reboot.
   If a step fails, DO NOT REBOOT - fix the cable/port and re-run the script to resume safely from
   fastboot.
@@ -34,6 +35,7 @@ Install by hand (if you prefer not to use the scripts; replace <slot> with a or 
   fastboot flash system_<slot> system.img
   fastboot flash system_ext_<slot> system_ext.img
   fastboot flash product_<slot> product.img
+  fastboot flash vendor_<slot> vendor.img
   fastboot reboot bootloader
   fastboot flash boot_<slot> boot.img
   fastboot flash dtbo_<slot> dtbo.img

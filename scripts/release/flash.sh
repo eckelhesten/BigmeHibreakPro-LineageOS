@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # First install of LineageOS for the Bigme HiBreak Pro (B/W EEA), from this folder's images.
-# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and stock firmware
-# Bigme_HiBreak_EEA_V1.0_20260312 (slot A or slot B; also works when switching LineageOS flavours).
+# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
+# firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
+# image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
+# phone's own stock version doesn't matter.
 #
 # WIPES THE PHONE. Stops at the first error and leaves the phone in fastboot; if anything fails,
 # DO NOT REBOOT - fix the cable/port and re-run `bash flash.sh` to resume safely.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-EXPECTED_VENDOR_FP="Bigme/HiBreak_EEA/Smartphone:12/SP1A.210812.016/1773045151:user/release-keys"
+# Product names from ro.vendor.build.fingerprint (Bigme/<product>/...) this package installs on.
+SUPPORTED_PRODUCTS="HiBreak_EEA"
 FLASHING=0
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -117,10 +120,21 @@ if [ "$mode" = adb ]; then
   hw=$(adb shell getprop ro.boot.hardware </dev/null | tr -d '\r')
   [ "$hw" = mt6877 ] || die "unexpected hardware '${hw}', expected 'mt6877' (Bigme HiBreak Pro)"
 
+  # The serial starts with the model code: B651 is the black-and-white HiBreak Pro.
+  serial=$(adb shell getprop ro.serialno </dev/null | tr -d '\r')
+  case "$serial" in
+    B651*) ;;
+    *) die "unexpected serial '${serial}': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models" ;;
+  esac
+
+  # Stock or LineageOS, the vendor fingerprint names the region: Bigme/<product>/...
   vfp=$(adb shell getprop ro.vendor.build.fingerprint </dev/null | tr -d '\r')
-  if [ "$vfp" != "$EXPECTED_VENDOR_FP" ]; then
-    die "unexpected vendor firmware '${vfp}'. This ROM requires the black-and-white EEA HiBreak Pro running stock Bigme_HiBreak_EEA_V1.0_20260312 (not Color, CN, or other versions)."
-  fi
+  product=$(printf '%s' "$vfp" | cut -d/ -f2)
+  case " $SUPPORTED_PRODUCTS " in
+    *" $product "*) ;;
+    *) die "unexpected firmware '${vfp}': this ROM supports the ${SUPPORTED_PRODUCTS} firmware of the black-and-white HiBreak Pro (any version), not '${product}'" ;;
+  esac
+  build=$(adb shell getprop ro.build.display.id </dev/null | tr -d '\r')
 
   locked=$(adb shell getprop ro.boot.flash.locked </dev/null | tr -d '\r')
   vstate=$(adb shell getprop ro.boot.vbmeta.device_state </dev/null | tr -d '\r')
@@ -134,7 +148,7 @@ if [ "$mode" = adb ]; then
     a|b) ;;
     *) die "unexpected active slot '${raw_slot}'" ;;
   esac
-  echo "phone ready over adb: Bigme HiBreak Pro (20260312 vendor), unlocked, slot ${slot}"
+  echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}), unlocked, slot ${slot}"
 else
   slot=$(fb_slot)
   [ -n "$slot" ] || die "could not read current-slot from fastboot"
@@ -189,10 +203,11 @@ if [ "$mode" = fastbootd ]; then
     fastboot snapshot-update cancel
   fi
 
-  step "Flashing system, system_ext, product (slot ${slot})"
+  step "Flashing system, system_ext, product, vendor (slot ${slot})"
   fastboot flash "system_${slot}" system.img
   fastboot flash "system_ext_${slot}" system_ext.img
   fastboot flash "product_${slot}" product.img
+  fastboot flash "vendor_${slot}" vendor.img
 
   step "Rebooting to the bootloader"
   fastboot reboot bootloader

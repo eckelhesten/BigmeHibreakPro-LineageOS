@@ -70,6 +70,6 @@
             android:title="@string/key_f2"
             android:entries="@array/key_action_entries"
             android:entryValues="@array/key_action_values"
-            android:defaultValue="eink_mode" />
+            android:defaultValue="ringer" />
     </PreferenceCategory>
 </PreferenceScreen>

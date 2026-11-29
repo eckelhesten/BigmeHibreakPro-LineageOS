@@ -22,7 +22,7 @@ trap 'ssh "${SSH_ARR[@]}" -o ControlPath="$CM_DIR/cm" -O exit "$H" >/dev/null 2>
 SSH_ARR+=(-o ControlMaster=auto -o "ControlPath=$CM_DIR/cm" -o ControlPersist=120)
 P=/srv/lineage/out/target/product/hibreakpro
 
-REQ_IMGS=(boot.img dtbo.img vbmeta.img vbmeta_system.img vbmeta_vendor.img system.img system_ext.img product.img)
+REQ_IMGS=(boot.img dtbo.img vbmeta.img vbmeta_system.img vbmeta_vendor.img system.img system_ext.img product.img vendor.img)
 OPT_IMGS=(super_empty.img)
 LOGS=(build.log sepolicy-check.log release-check.log sync3.log)
 

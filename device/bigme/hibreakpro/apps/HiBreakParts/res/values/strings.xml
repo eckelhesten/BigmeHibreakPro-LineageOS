@@ -82,6 +82,7 @@
 
     <string name="action_none">Do nothing</string>
     <string name="action_eink_refresh">Refresh screen</string>
+    <string name="action_ringer">Ring / vibrate</string>
     <string name="action_eink_mode">Reading mode on/off</string>
     <string name="action_frontlight">Front light on/off</string>
     <string name="action_flashlight">Flashlight on/off</string>
@@ -114,6 +115,7 @@
     <string-array name="key_action_entries">
         <item>@string/action_none</item>
         <item>@string/action_eink_refresh</item>
+        <item>@string/action_ringer</item>
         <item>@string/action_eink_mode</item>
         <item>@string/action_frontlight</item>
         <item>@string/action_flashlight</item>
@@ -125,6 +127,7 @@
     <string-array name="key_action_values">
         <item>none</item>
         <item>eink_refresh</item>
+        <item>ringer</item>
         <item>eink_mode</item>
         <item>frontlight</item>
         <item>flashlight</item>

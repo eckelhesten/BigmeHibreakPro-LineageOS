@@ -1,0 +1,145 @@
+From 9470521a7aff2a684e40bc4d7b23e067cf9a4092 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sun, 29 Nov 2026 08:56:04 +0100
+Subject: [PATCH] sf: e-ink: non-flashing Normal (0xb2) wake one-shot
+
+Default debug.sf.eink_sleep.wake_mode to Normal (0xb2, non-flashing DU)
+instead of GC16 (4), matching unlock_mode and avoiding a full-screen
+flash on every unlock/wake from the sleep screen (and skipping HWC's
+120 ms GC16 batching window). Going to sleep keeps its GC16 clean
+refresh (debug.sf.eink_sleep.clean=4).
+
+- Gate Default (0xb3) dither toggling (useDitherToggle) on a GC16 wake
+  (wakeMode == 4) so non-flashing wakes restore global_refresh_mode
+  without mutating its high dither bits, while keeping the toggle active
+  if debug.sf.eink_sleep.wake_mode=4 is set at runtime.
+- Pass the actual wake/unlock oneShot into noteAwakeRelease() so
+  mWakeReleasedAt is only tracked for GC16 wakes and mLastAntiFlickerFrame
+  is also recorded when a 0xb2/0xb3 one-shot runs over a non-A2/DU base
+  mode (e.g. waking into Reading 0xb1 and immediately re-locking).
+---
+ .../DisplayHardware/EinkMotion.cpp            | 24 +++++++++++--------
+ .../DisplayHardware/EinkMotion.h              | 12 +++++-----
+ 2 files changed, 20 insertions(+), 16 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index a98251a..7cc6341 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -128,7 +128,8 @@ uint32_t EinkMotion::holdOneShot() const {
+ }
+ 
+ bool EinkMotion::useDitherToggle(uint32_t mode) const {
+-    return mConfig.enhance && mConfig.wakeDither != 0u && (mode & 0xffu) == 0xb3u;
++    return mConfig.enhance && mConfig.wakeDither != 0u && (mConfig.wakeMode & 0xffffu) == 4u &&
++            (mode & 0xffu) == 0xb3u;
+ }
+ 
+ uint32_t EinkMotion::wakeDitherFor(uint32_t mode) const {
+@@ -141,12 +142,13 @@ uint32_t EinkMotion::wakeDitherFor(uint32_t mode) const {
+     return 0u;
+ }
+ 
+-void EinkMotion::noteAwakeRelease(nsecs_t now, bool gc16Wake) {
++void EinkMotion::noteAwakeRelease(nsecs_t now, uint32_t oneShot) {
+     const uint32_t fullMode = readMode();
+     const uint32_t low = fullMode & 0xffu;
+-    if (low == 0u || low == 0xb2u || low == 0xb3u) {
++    const uint32_t shotLow = oneShot & 0xffu;
++    if (low == 0u || low == 0xb2u || low == 0xb3u || shotLow == 0xb2u || shotLow == 0xb3u) {
+         mLastAntiFlickerFrame = now;
+-        if (gc16Wake && low == 0xb3u) {
++        if ((oneShot & 0xffffu) == 4u && low == 0xb3u) {
+             const uint32_t d = (fullMode >> 29) & 0x3u;
+             mWakeReleasedAt = now;
+             mWakeReleasedDither = d != 0u ? d : 3u;
+@@ -222,10 +224,10 @@ void EinkMotion::reloadTunables() {
+     c.sleepMin = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.min_ms", 600));
+     c.sleepMax = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.max_ms", 1500));
+     c.armDelay = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.arm_ms", 100));
+-    // Waking up: GC16 (the class comment); the composer may read the one-shot ~46 ms late, so it
+-    // is armed early in the wake hold.
++    // Waking up: Normal (0xb2, non-flashing DU); the composer may read the one-shot ~46 ms late,
++    // so it is armed early in the wake hold.
+     c.wakeArm = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.wake_arm_ms", 20));
+-    c.wakeMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.wake_mode", 4);
++    c.wakeMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.wake_mode", 0xb2);
+     c.wakeDither = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.wake_dither", 1);
+     c.enhance = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance", 0) > 0;
+     c.unlockMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.unlock_mode", 0xb2);
+@@ -482,7 +484,7 @@ void EinkMotion::releaseWithSleepScreen(nsecs_t now) {
+     ALOGI("%s: panel released after %d ms, in the first frame %s the sleep screen",
+           mFreezeForSleep ? "asleep" : "awake", static_cast<int>(ns2ms(now - mFreezeStart)),
+           mFreezeForSleep ? "with" : "without");
+-    if (!mFreezeForSleep) noteAwakeRelease(now, true);
++    if (!mFreezeForSleep) noteAwakeRelease(now, holdOneShot());
+     if (!mFreezeForSleep) mSleepScreenSeen = false;
+     mFrozen = false;
+     mFingerHeld = false;
+@@ -865,6 +867,7 @@ void EinkMotion::threadLoop() {
+                 continue;
+             }
+             if (!mForceArmed) armOneShot(now);
++            uint32_t oneShot = holdOneShot();
+             uint32_t pageBase = 0;
+             if (mFreezeForUnlock && mBarsActive && !(mConfig.readingBars && mBarsVisible) &&
+                 takeBarsBase(&pageBase)) {
+@@ -872,7 +875,8 @@ void EinkMotion::threadLoop() {
+                 // so barsMode stood in for the page mode): the page mode back and the page shown
+                 // in it now, not the wake mode and then a held page update of its own.
+                 writeMode(pageBase);
+-                base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(pageBase)));
++                oneShot = pageWaveform(pageBase);
++                base::SetProperty(kForceModeProperty, std::to_string(oneShot));
+                 mTurnReleased = now;
+             }
+             // The screen has settled: show it in one update.
+@@ -886,7 +890,7 @@ void EinkMotion::threadLoop() {
+                            : "",
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "");
+             if (!mFreezeForSleep) {
+-                noteAwakeRelease(now, !mFreezeForUnlock || mUnlockAfterWake);
++                noteAwakeRelease(now, oneShot);
+             }
+             if (!mFreezeForSleep && !mFreezeForUnlock) mSleepScreenSeen = false;
+             mFrozen = false;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 8b28fbd..aea0cf4 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -70,10 +70,10 @@ namespace android {
+ // panel ~0.45 s until the composer's own full refresh, though SurfaceFlinger composed home by
+ // 0.25 s. Now a thread waits on vendor.xrz.hibreak_sleep itself (holds begin ~3 ms after the key),
+ // the wake one-shot is armed .wake_arm_ms (20) into the hold, and the release in the first frame
+-// without the sleep screen comes no sooner than .screen_quiet_ms after the arming. The wake
+-// one-shot is GC16 (.wake_mode 4): Normal left a ghost of the clock's numerals, GC4 a fainter one,
+-// GC16 none (three wakes each). An unlock hold uses .unlock_mode (Normal), unless it carries on a
+-// wake hold (a fingerprint match from the sleep screen), which keeps the wake's GC16.
++// without the sleep screen comes no sooner than .screen_quiet_ms after the arming. Both wake and
++// unlock one-shots default to Normal (0xb2, non-flashing DU): faster than GC16 (no 120 ms composer
++// window) and avoids flashing on every unlock. Setting debug.sf.eink_sleep.wake_mode=4 restores
++// the flashing GC16 wake refresh (along with the Default dither toggle below).
+ // The composer copies only the client target's damage into its own picture, and after a release
+ // it may commit a later frame than the one with the new screen. .full_damage_ms makes the damage
+ // the whole screen for that long after a release (Output::setEinkFullDamageUntil); 0 by default:
+@@ -155,7 +155,7 @@ private:
+         uint32_t sleepClean = 4;     // .clean: one-shot waveform for the sleep image, 0 = none
+         nsecs_t armDelay = 0;       // .arm_ms: when the one-shot is armed during the hold
+         nsecs_t wakeArm = 0;        // .wake_arm_ms: the same for the wake hold (see the comment)
+-        uint32_t wakeMode = 4;       // .wake_mode: one-shot mode for the first picture awake
++        uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
+         // Kernel dither override (HWC force_global_refresh_mode bits [31:29]) for wake GC16: in
+         // Default (0xb3) with the 1-bit pass on, EinkMotion alternates 0xb3's kernel dither
+         // between 1 and 2 across sleep cycles against mKernelA2Dither and sets wake GC16's dither
+@@ -210,7 +210,7 @@ private:
+     uint32_t holdOneShot() const;
+     bool useDitherToggle(uint32_t mode) const;
+     uint32_t wakeDitherFor(uint32_t mode) const;
+-    void noteAwakeRelease(nsecs_t now, bool gc16Wake);
++    void noteAwakeRelease(nsecs_t now, uint32_t oneShot);
+     void armOneShot(nsecs_t now);
+     void beginUnlockHold(nsecs_t now);
+     bool fingerReading();
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,20 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Carrier settings AOSP's CarrierConfig assets lack, merged on top of the carrier's own file
-     (DefaultCarrierConfigService reads res/xml/vendor.xml last). Keep entries per carrier:
-     a filterless entry would also override carriers that turn VoLTE off on purpose.
+<!-- Merged last on top of AOSP's CarrierConfig assets by DefaultCarrierConfigService.
 
-     VoLTE needs carrier_volte_available_bool on top of the device's
-     config_device_volte_available (com.android.ims.ImsManager.isVolteEnabledByPlatform);
-     AOSP defaults it to false. -->
+     AOSP defaults carrier_volte_available_bool and carrier_wfc_ims_available_bool to false and
+     only enables them for a small subset of carriers (68 and 8 out of 402 XMLs in Android 16;
+     zero set carrier_volte_available_bool=false). Without carrier_volte_available_bool=true,
+     ImsManager actively disables VoLTE in MediaTek's IMS service/RIL on every boot, breaking
+     voice calls on LTE-only networks (e.g. 3 SE, Telstra/Optus/Vodafone AU).
+
+     Enable both globally so MediaTek's modem (persist.vendor.mtk_dynamic_ims_switch=1) and
+     carrier registration decide, matching stock behaviour. Per-carrier keys (default WFC mode,
+     MTU, UT, etc.) are untouched; AOSP defaults keep VoLTE on and editable, WFC off until the
+     user enables it in Settings, and VT off. -->
 <carrier_config_list>
-    <!-- 3 Sweden (Hi3G Access, carrier id 1691): no 2G, 3G switched off, so voice is VoLTE only.
-         AOSP has no config for it. Filter by cid rather than mcc/mnc: aapt2 compiles mnc="02"
-         as integer 2, which fails DefaultCarrierConfigService's string match against "02". -->
-    <carrier_config cid="1691" name="3_se">
+    <carrier_config>
         <boolean name="carrier_volte_available_bool" value="true" />
-        <boolean name="editable_enhanced_4g_lte_bool" value="true" />
-        <boolean name="enhanced_4g_lte_on_by_default_bool" value="true" />
-        <boolean name="carrier_vt_available_bool" value="false" />
-        <boolean name="carrier_wfc_ims_available_bool" value="false" />
+        <boolean name="carrier_wfc_ims_available_bool" value="true" />
     </carrier_config>
 </carrier_config_list>

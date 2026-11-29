@@ -44,11 +44,11 @@
     <bool name="config_dreamsSupported">false</bool>
     <bool name="config_dreamsEnabledByDefault">false</bool>
 
-    <!-- VoLTE through MediaTek's IMS service. Carriers still have to allow it
-         (carrier_volte_available_bool; CarrierConfigHiBreakPro adds the ones AOSP lacks).
-         Video calling and Wi-Fi calling stay off: ViLTE needs MediaTek's vtservice and media
-         libraries on system, which we don't carry, and Wi-Fi calling is untested. -->
+    <!-- VoLTE and Wi-Fi calling through MediaTek's IMS service (CarrierConfigHiBreakPro enables
+         both globally since AOSP's CarrierConfig leaves most carriers disabled by default; WFC
+         stays off until the user enables it in Settings). Video calling stays off: ViLTE needs
+         MediaTek's vtservice and media libraries on system, which we don't carry. -->
     <bool name="config_device_volte_available">true</bool>
     <bool name="config_device_vt_available">false</bool>
-    <bool name="config_device_wfc_ims_available">false</bool>
+    <bool name="config_device_wfc_ims_available">true</bool>
 </resources>

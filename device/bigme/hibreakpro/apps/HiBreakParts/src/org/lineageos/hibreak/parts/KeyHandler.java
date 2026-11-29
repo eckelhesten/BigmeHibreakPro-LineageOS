@@ -6,14 +6,18 @@ package org.lineageos.hibreak.parts;
 import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.app.StatusBarManager;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.ContentObserver;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.input.InputManager;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -51,6 +55,8 @@ public class KeyHandler implements DeviceKeyHandler {
     private final Context mContext;
     private final Handler mHandler = BackgroundThread.getHandler();
     private volatile int mKeypadDeviceId = DEVICE_UNKNOWN;
+    private volatile String mActionF1 = Keys.DEFAULT_KEY_F1;
+    private volatile String mActionF2 = Keys.DEFAULT_KEY_F2;
     private volatile boolean mTorchOn;
     private String mTorchCameraId;
     private boolean mTorchCallbackRegistered;
@@ -67,16 +73,20 @@ public class KeyHandler implements DeviceKeyHandler {
         mHandler.post(() -> {
             resolveKeypad();
             initTorch();
+            observeActions();
         });
     }
 
     @Override
     public KeyEvent handleKeyEvent(KeyEvent event) {
         final String setting;
+        final String action;
         if (event.getScanCode() == SCAN_F1 && event.getKeyCode() == KeyEvent.KEYCODE_F1) {
             setting = Keys.KEY_F1;
+            action = mActionF1;
         } else if (event.getScanCode() == SCAN_F2 && event.getKeyCode() == KeyEvent.KEYCODE_F2) {
             setting = Keys.KEY_F2;
+            action = mActionF2;
         } else {
             return event;
         }
@@ -86,6 +96,10 @@ public class KeyHandler implements DeviceKeyHandler {
         if (keypad == DEVICE_UNKNOWN) {
             mHandler.post(this::resolveKeypad);
         } else if (event.getDeviceId() != keypad) {
+            return event;
+        }
+        // When set to "none", pass the key through unchanged so apps (e.g. Key Mapper) receive it.
+        if ("none".equals(action)) {
             return event;
         }
         if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
@@ -102,6 +116,45 @@ public class KeyHandler implements DeviceKeyHandler {
             });
         }
         return null;
+    }
+
+    private void observeActions() {
+        ContentResolver cr = mContext.getContentResolver();
+        ContentObserver observer = new ContentObserver(mHandler) {
+            @Override
+            public void onChange(boolean selfChange, Uri uri) {
+                refreshActions();
+            }
+        };
+        try {
+            cr.registerContentObserver(Settings.System.getUriFor(Keys.KEY_F1), false, observer,
+                    UserHandle.USER_ALL);
+            cr.registerContentObserver(Settings.System.getUriFor(Keys.KEY_F2), false, observer,
+                    UserHandle.USER_ALL);
+            mContext.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    refreshActions();
+                }
+            }, new IntentFilter(Intent.ACTION_USER_SWITCHED), null, mHandler,
+                    Context.RECEIVER_NOT_EXPORTED);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "action observer setup failed", e);
+        }
+        refreshActions();
+    }
+
+    private void refreshActions() {
+        try {
+            int userId = ActivityManager.getCurrentUser();
+            ContentResolver cr = mContext.getContentResolver();
+            String f1 = Settings.System.getStringForUser(cr, Keys.KEY_F1, userId);
+            String f2 = Settings.System.getStringForUser(cr, Keys.KEY_F2, userId);
+            mActionF1 = f1 != null ? f1 : Keys.DEFAULT_KEY_F1;
+            mActionF2 = f2 != null ? f2 : Keys.DEFAULT_KEY_F2;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "action lookup failed", e);
+        }
     }
 
     private PowerManager.WakeLock wakeLock() {

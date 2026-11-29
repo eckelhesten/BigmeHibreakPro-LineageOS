@@ -49,6 +49,11 @@ debug.sf.eink_motion=1
 # which made SystemUI's falsing check send swipes up on the lock screen back from the bouncer.
 # frameworks/native patch 0010.
 debug.sf.dpi_override=300
+# Pace SurfaceFlinger and Choreographer to the panel's FAST (0x11) pass (~35.0 ms / 28.6 Hz)
+# instead of the composer's advertised 60 Hz (16.67 ms), avoiding periodic ~50 ms beat jumps and
+# ~2x redundant GPU/HWC work. frameworks/native patch 0033; debug.sf.eink_vsync_us overrides live
+# at runtime (16667 restores 60 Hz, 0 reverts to this period).
+debug.sf.vsync_period_us=35000
 
 # Sleep screen: SystemUI covers the always-on display with its e-ink sleep screen (clock, date,
 # notification icons; frameworks/base EinkSleepScreen), and SurfaceFlinger holds the panel while
@@ -111,3 +116,8 @@ bluetooth.profile.pan.nap.enabled=true
 bluetooth.profile.pan.panu.enabled=true
 bluetooth.profile.pbap.server.enabled=true
 bluetooth.profile.sap.server.enabled=true
+
+# Bluetooth Class of Device: Phone/Smartphone (0x5A = networking/capturing/object transfer/telephony,
+# 0x02 = phone, 0x0C = smartphone). Without it, AOSP Bluetooth falls back to Unclassified
+# (0x00,0x1F,0x00) and peers that check CoD (e.g. watches, car kits) reject classic connections.
+bluetooth.device.class_of_device=90,2,12

@@ -15,8 +15,13 @@ cd "$SRC" || { echo "BUILD_RESULT=no-src-dir"; exit 1; }
 mkdir -p device/bigme vendor/bigme
 rsync -rlpD --checksum --delete /srv/hibreak-src/device/bigme/ device/bigme/ \
   || { echo "BUILD_RESULT=rsync-device-failed"; exit 1; }
-rsync -rlpD --checksum --delete /srv/hibreak-src/vendor/bigme/ vendor/bigme/ \
+rsync -rlpD --checksum --delete --exclude=hibreakpro/prebuilt/kernel \
+  /srv/hibreak-src/vendor/bigme/ vendor/bigme/ \
   || { echo "BUILD_RESULT=rsync-vendor-failed"; exit 1; }
+python3 /srv/hibreak-src/scripts/build/patch-kernel.py \
+  /srv/hibreak-src/vendor/bigme/hibreakpro/prebuilt/kernel \
+  -o vendor/bigme/hibreakpro/prebuilt/kernel \
+  || { echo "BUILD_RESULT=patch-kernel-failed"; exit 1; }
 
 HIBREAK_FLAVOR="${HIBREAK_FLAVOR:-microg}"
 case "$HIBREAK_FLAVOR" in

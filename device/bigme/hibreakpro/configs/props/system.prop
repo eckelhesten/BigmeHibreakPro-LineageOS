@@ -49,11 +49,6 @@ debug.sf.eink_motion=1
 # which made SystemUI's falsing check send swipes up on the lock screen back from the bouncer.
 # frameworks/native patch 0010.
 debug.sf.dpi_override=300
-# Pace SurfaceFlinger and Choreographer to the panel's FAST (0x11) pass (~35.0 ms / 28.6 Hz)
-# instead of the composer's advertised 60 Hz (16.67 ms), avoiding periodic ~50 ms beat jumps and
-# ~2x redundant GPU/HWC work. frameworks/native patch 0033; debug.sf.eink_vsync_us overrides live
-# at runtime (16667 restores 60 Hz, 0 reverts to this period).
-debug.sf.vsync_period_us=35000
 
 # Sleep screen: SystemUI covers the always-on display with its e-ink sleep screen (clock, date,
 # notification icons; frameworks/base EinkSleepScreen), and SurfaceFlinger holds the panel while

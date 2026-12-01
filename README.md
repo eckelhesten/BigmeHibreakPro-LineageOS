@@ -1,5 +1,9 @@
 # LineageOS for Bigme Hibreak Pro
 
+[![Latest release](https://img.shields.io/github/v/release/eckelhesten/BigmeHibreakPro-LineageOS?label=release)](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/eckelhesten/BigmeHibreakPro-LineageOS/total)](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases)
+[![License](https://img.shields.io/github/license/eckelhesten/BigmeHibreakPro-LineageOS)](LICENSE)
+
 **LineageOS 23.2 (Android 16)** for the black-and-white **Bigme HiBreak Pro** (`B651`).
 
 Clean Android without Bigme's bloatware and questionable software, with a custom e-ink stack made for this screen:
@@ -75,12 +79,16 @@ E-reader apps switch to Reading automatically. You can also toggle it from Quick
 ## Keep in Mind
 
 - Banking and ID apps may not work if they block unofficial Android builds or unlocked bootloaders.
-- VoLTE has only been tested on one carrier so far. If it does not work on yours, [open an issue](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues) with your carrier's name.
+- VoLTE has only been tested on one carrier so far. Whether it works on yours or not, please [send a carrier report](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues/new?template=carrier_report.yml).
 - The bootloader stays unlocked.
+
+## Reporting Problems
+
+[Open an issue](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues/new/choose) and pick the template that fits. Mention your version and flavour, and for anything on the screen, add a photo of the phone: screenshots don't show what the e-ink panel displays. Security problems go through [private reporting](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/security/advisories/new) instead.
 
 ## Building from Source
 
-The device tree and HiBreakParts are in `device/bigme/hibreakpro`, LineageOS patches in `patches/`, manifests in `manifests/`, and build scripts in `scripts/`. Extract the proprietary files from your phone into `vendor/bigme/hibreakpro`, then follow [docs/building.md](docs/building.md) and [docs/signing.md](docs/signing.md).
+The device tree and HiBreakParts are in `device/bigme/hibreakpro`, LineageOS patches in `patches/`, manifests in `manifests/`, and build scripts in `scripts/`. Extract the proprietary files from your phone into `vendor/bigme/hibreakpro`, then follow [docs/building.md](docs/building.md) and [docs/signing.md](docs/signing.md). Fixes are welcome: see [CONTRIBUTING](.github/CONTRIBUTING.md).
 
 ## Support the Project
 

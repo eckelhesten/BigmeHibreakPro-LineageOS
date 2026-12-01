@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Installing and updating
+    url: https://github.com/eckelhesten/BigmeHibreakPro-LineageOS#installing
+    about: Step-by-step install, update and flavour instructions in the README.
+  - name: Support the project on Ko-fi
+    url: https://ko-fi.com/eckelhesten
+    about: Build servers and tools cost money. Chipping in helps keep releases coming.

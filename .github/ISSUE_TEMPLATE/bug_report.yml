@@ -1,0 +1,74 @@
+name: Bug report
+description: Something doesn't work or behaves differently from stock.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please check the [open issues](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues) first, and make sure you are on the [latest release](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases/latest).
+        Calls, VoLTE or Wi-Fi calling? Use the **Carrier report** template instead.
+  - type: input
+    id: version
+    attributes:
+      label: ROM version
+      description: Settings > About phone > Android version > LineageOS version, or the zip you installed.
+      placeholder: lineage-23.2-hibreakpro-1.0.10
+    validations:
+      required: true
+  - type: dropdown
+    id: flavour
+    attributes:
+      label: Flavour
+      options:
+        - gapps
+        - microG
+        - vanilla
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you get to this version?
+      options:
+        - Clean install with flash.sh / flash.ps1
+        - Update from an earlier version (Updater > Install local update)
+        - Something else (explain below)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+  - type: dropdown
+    id: stock
+    attributes:
+      label: Did it work on stock firmware?
+      options:
+        - "Yes"
+        - "No"
+        - Don't know
+  - type: textarea
+    id: media
+    attributes:
+      label: Photos or videos
+      description: For anything on the screen (ghosting, refresh, colours, flicker), a photo or short video of the phone helps far more than a screenshot, because screenshots don't show what the e-ink panel actually displays.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Turn on USB debugging, reproduce the problem, then run `adb logcat -d > logcat.txt` and attach the file (drag it into this box).
+        Logs can contain phone numbers, account names and IMEIs: look through them and mask anything private before posting.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Apps involved (with version), settings you changed, carrier, region of your phone, workarounds you found.

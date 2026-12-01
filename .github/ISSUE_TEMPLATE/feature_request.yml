@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest something new or a change to how something works.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like?
+      description: Describe the feature and what you would use it for.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you do today instead, and what is missing or awkward about it.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Links, research, how stock firmware or another device does it, screenshots.

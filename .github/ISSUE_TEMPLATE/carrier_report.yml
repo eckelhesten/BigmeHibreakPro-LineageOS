@@ -1,0 +1,59 @@
+name: Carrier report (calls, VoLTE, Wi-Fi calling, SMS, mobile data)
+description: Tell us how calls and mobile data work with your carrier, whether it works or not.
+labels: [telephony]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        VoLTE and Wi-Fi calling depend on the carrier, and only a few have been tested. Reports that everything **works** are just as useful as problems.
+  - type: input
+    id: carrier
+    attributes:
+      label: Carrier and country
+      placeholder: Telstra, Australia
+    validations:
+      required: true
+  - type: input
+    id: mccmnc
+    attributes:
+      label: MCC-MNC (if you know it)
+      description: Shown in Settings > About phone > SIM status, or in apps such as Network Cell Info.
+      placeholder: 505-01
+  - type: input
+    id: version
+    attributes:
+      label: ROM version and flavour
+      placeholder: 1.0.10 gapps
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works on this ROM
+      options:
+        - label: Calls (any network)
+        - label: VoLTE (calls over 4G, HD icon or 4G stays on during a call)
+        - label: Wi-Fi calling
+        - label: SMS
+        - label: Mobile data
+        - label: 5G
+  - type: checkboxes
+    id: stock
+    attributes:
+      label: What worked on stock firmware
+      options:
+        - label: VoLTE
+        - label: Wi-Fi calling
+        - label: 5G
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What doesn't work, and what you already tried (toggles under Settings > Network & internet > SIMs).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Optional. With USB debugging on, try the call or toggle, then run `adb logcat -b all -d > logcat.txt` and attach it.
+        Radio logs contain your phone number and IMEI: mask them before posting.

@@ -79,7 +79,6 @@ E-reader apps switch to Reading automatically. You can also toggle it from Quick
 ## Keep in Mind
 
 - Banking and ID apps may not work if they block unofficial Android builds or unlocked bootloaders.
-- VoLTE has only been tested on one carrier so far. Whether it works on yours or not, please [send a carrier report](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues/new?template=carrier_report.yml).
 - The bootloader stays unlocked.
 
 ## Reporting Problems

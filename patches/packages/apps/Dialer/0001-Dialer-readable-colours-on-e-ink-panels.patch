@@ -1,0 +1,770 @@
+From cb86e938803a9994e77a81039926cd979fe5d3a6 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Mon, 30 Nov 2026 21:54:05 +0100
+Subject: [PATCH] Dialer: readable colours on e-ink panels
+
+With debug.sysui.eink_palette=1 (the property SystemUI uses for its
+two-tone palette) the light half of every tonal colour is paper and the
+dark half ink, and other colours become dithered greys. Dialer drew
+white text and icons on several of them:
+
+- letter tiles: letter_tile_colors[hash % 12] (accent shades 300-600),
+  a light grey for numbers without a name and a red for spam, all with
+  a white letter, so half the contacts had a blank avatar in the call
+  log, contacts, speed dial, call details, on the call screen and in
+  the call notifications. Every tile is ink with a paper letter; a
+  circle also gets a paper ring, so it shows on the black call screen;
+- the call screen: a gradient from accent1_600 over 500 to 400 behind
+  white text, white from the middle down (answer hints, call buttons,
+  end call). Solid black for every call, spam included;
+- the red end-call and decline and the green answer discs (voice and
+  video calls, the two-button answer mode): a white disc with a black
+  ring and icon, which reads on the black screen and on the white
+  dialpad sheet. The answer puck's green icon and its green and red
+  fills while dragged are black;
+- the dialpad's green call button: ink with a paper icon;
+- the blue, green and red call-type arrows and the red missed-call
+  text: the icon and text colours;
+- SIM highlight colours, the coloured answer and decline action text
+  in call notifications, the red spam avatar: dropped or ink;
+- the bottom bar's selected-tab pill (accent2_200, paper): an ink ring;
+- call statistics bars (four colours on a grey track): ink on paper in
+  an ink outline.
+
+Ink and paper come from the page colour the app really gets (EinkUi),
+snapped to black or white: the palette, not the night mode, decides
+it, and today it makes the page white in dark mode too.
+
+Separately, an off switch is drawn like Material 3's (an outlined
+surface track and a thumb in the theme colour): the filled grey track
+with a white thumb looked the same as an on switch once neutral2_500
+is ink.
+
+Change-Id: Ie79cd81000ef5a38475a63c835e8174298fd1fa9
+---
+ .../dialer/app/res/drawable/switch_track.xml  |  2 +
+ .../android/dialer/app/res/values/colors.xml  |  9 +-
+ .../CallDetailsEntryViewHolder.java           |  5 +
+ .../calllogutils/CallTypeIconsView.java       | 18 ++--
+ .../calllogutils/PhoneAccountUtils.java       |  6 ++
+ java/com/android/dialer/common/EinkUi.java    | 91 +++++++++++++++++++
+ .../dialer/dialpadview/DialpadFragment.java   |  8 ++
+ .../dialer/lettertile/LetterTileDrawable.java | 30 +++++-
+ .../main/impl/bottomnav/BottomNavItem.java    | 10 +-
+ .../android/dialer/widget/LinearColorBar.java | 26 ++++++
+ .../android/incallui/StatusBarNotifier.java   | 18 ++++
+ .../android/incallui/ThemeColorManager.java   | 15 +++
+ .../impl/answermethod/FlingUpDownMethod.java  | 26 ++++--
+ .../impl/answermethod/TwoButtonMethod.java    |  7 ++
+ .../incallui/incall/impl/InCallFragment.java  |  5 +
+ .../impl/SurfaceViewVideoCallFragment.java    |  6 ++
+ .../video/impl/VideoCallFragment.java         |  5 +
+ 17 files changed, 269 insertions(+), 18 deletions(-)
+ create mode 100644 java/com/android/dialer/common/EinkUi.java
+
+diff --git a/java/com/android/dialer/app/res/drawable/switch_track.xml b/java/com/android/dialer/app/res/drawable/switch_track.xml
+index f54a350..a2f7c50 100644
+--- a/java/com/android/dialer/app/res/drawable/switch_track.xml
++++ b/java/com/android/dialer/app/res/drawable/switch_track.xml
+@@ -21,5 +21,7 @@
+     android:height="28dp">
+ 
+     <solid android:color="@color/switch_track_color" />
++    <!-- The outline that shows an off switch's track (see thumb_off_color). -->
++    <stroke android:width="2dp" android:color="@color/track_on_color" />
+     <corners android:radius="35dp" />
+ </shape>
+diff --git a/java/com/android/dialer/app/res/values/colors.xml b/java/com/android/dialer/app/res/values/colors.xml
+index 45aba55..3ef9959 100644
+--- a/java/com/android/dialer/app/res/values/colors.xml
++++ b/java/com/android/dialer/app/res/values/colors.xml
+@@ -32,12 +32,15 @@
+   <!-- Material next thumb disable color-->
+   <color name="thumb_disabled_color">@android:color/black</color>
+ 
+-  <!-- Material next thumb off color-->
+-  <color name="thumb_off_color">@color/dialer_background_color</color>
++  <!-- Material next thumb off color. An off switch is drawn like Material 3's: a surface track
++       with an outline (switch_track.xml) and a thumb in the theme colour. The stock filled grey
++       track with a surface thumb looked like an on switch on an e-ink panel, where the two-tone
++       palette makes neutral2_500 as black as the on track. -->
++  <color name="thumb_off_color">@color/track_on_color</color>
+ 
+   <!-- Material next track on color-->
+   <color name="track_on_color">@color/dialer_theme_color</color>
+ 
+   <!-- Material next track off color-->
+-  <color name="track_off_color">@android:color/system_neutral2_500</color>
++  <color name="track_off_color">@color/dialer_background_color</color>
+ </resources>
+diff --git a/java/com/android/dialer/calldetails/CallDetailsEntryViewHolder.java b/java/com/android/dialer/calldetails/CallDetailsEntryViewHolder.java
+index 3d11178..decce3c 100644
+--- a/java/com/android/dialer/calldetails/CallDetailsEntryViewHolder.java
++++ b/java/com/android/dialer/calldetails/CallDetailsEntryViewHolder.java
+@@ -46,6 +46,7 @@ import com.android.dialer.calllogutils.CallTypeIconsView;
+ import com.android.dialer.callrecord.CallRecording;
+ import com.android.dialer.callrecord.CallRecordingDataStore;
+ import com.android.dialer.callrecord.impl.CallRecorderService;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.glidephotomanager.PhotoInfo;
+ import com.android.dialer.oem.MotorolaUtils;
+ 
+@@ -205,6 +206,10 @@ public class CallDetailsEntryViewHolder extends RecyclerView.ViewHolder {
+   }
+ 
+   private static @ColorInt int getColorForCallType(Context context, int callType) {
++    if (EinkUi.ENABLED) {
++      // E-ink: red text is black in light mode and vanishes in dark mode.
++      return ContextCompat.getColor(context, R.color.dialer_secondary_text_color);
++    }
+     switch (callType) {
+       case Calls.OUTGOING_TYPE:
+       case Calls.VOICEMAIL_TYPE:
+diff --git a/java/com/android/dialer/calllogutils/CallTypeIconsView.java b/java/com/android/dialer/calllogutils/CallTypeIconsView.java
+index 51bbcf8..565367f 100644
+--- a/java/com/android/dialer/calllogutils/CallTypeIconsView.java
++++ b/java/com/android/dialer/calllogutils/CallTypeIconsView.java
+@@ -35,6 +35,7 @@ import androidx.appcompat.content.res.AppCompatResources;
+ import androidx.core.content.res.ResourcesCompat;
+ 
+ import com.android.dialer.R;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.theme.base.Theme;
+ import com.android.dialer.theme.base.ThemeComponent;
+ 
+@@ -283,20 +284,25 @@ public class CallTypeIconsView extends View {
+       final android.content.res.Resources r = context.getResources();
+       android.content.res.Resources.Theme contextTheme = context.getTheme();
+ 
++      Theme theme = ThemeComponent.get(context).theme();
++      int iconColor = theme.getColorIcon();
++      // E-ink: the blue, green and red arrows are faint grey dithers on the panel. They are
++      // drawn like the other call icons; the arrows' shapes tell the call types apart.
++      final boolean eink = EinkUi.ENABLED;
++
+       incoming = getBitmap(context, R.drawable.quantum_ic_call_received_vd_theme_24,
+-              r.getColor(R.color.answered_incoming_call, contextTheme), largeIcons);
++              eink ? iconColor : r.getColor(R.color.answered_incoming_call, contextTheme),
++              largeIcons);
+ 
+       // Create a rotated instance of the call arrow for outgoing calls.
+       outgoing = getBitmap(context, R.drawable.quantum_ic_call_made_vd_theme_24,
+-              r.getColor(R.color.answered_outgoing_call, contextTheme), largeIcons);
++              eink ? iconColor : r.getColor(R.color.answered_outgoing_call, contextTheme),
++              largeIcons);
+ 
+       // Need to make a copy of the arrow drawable, otherwise the same instance colored
+       // above will be recolored here.
+       missed = getBitmap(context, R.drawable.quantum_ic_call_missed_vd_theme_24,
+-              r.getColor(R.color.dialer_red, contextTheme), largeIcons);
+-
+-      Theme theme = ThemeComponent.get(context).theme();
+-      int iconColor = theme.getColorIcon();
++              eink ? iconColor : r.getColor(R.color.dialer_red, contextTheme), largeIcons);
+ 
+       voicemail = getBitmap(context, R.drawable.quantum_ic_voicemail_vd_theme_24, iconColor,
+               largeIcons);
+diff --git a/java/com/android/dialer/calllogutils/PhoneAccountUtils.java b/java/com/android/dialer/calllogutils/PhoneAccountUtils.java
+index 4fbff2b..eab0088 100644
+--- a/java/com/android/dialer/calllogutils/PhoneAccountUtils.java
++++ b/java/com/android/dialer/calllogutils/PhoneAccountUtils.java
+@@ -22,6 +22,7 @@ import android.telecom.PhoneAccountHandle;
+ 
+ import androidx.annotation.Nullable;
+ 
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.telecom.TelecomUtil;
+ 
+ /** Methods to help extract {@code PhoneAccount} information from database and Telecomm sources. */
+@@ -40,6 +41,11 @@ public class PhoneAccountUtils {
+ 
+   /** Extract account color from PhoneAccount object. */
+   public static int getAccountColor(Context context, @Nullable PhoneAccountHandle accountHandle) {
++    if (EinkUi.ENABLED) {
++      // E-ink: a SIM's highlight colour is a grey dither or paper on the panel; the label's
++      // text says which SIM.
++      return PhoneAccount.NO_HIGHLIGHT_COLOR;
++    }
+     final PhoneAccount account = TelecomUtil.getPhoneAccount(context, accountHandle);
+ 
+     // For single-sim devices the PhoneAccount will be NO_HIGHLIGHT_COLOR by default, so it is
+diff --git a/java/com/android/dialer/common/EinkUi.java b/java/com/android/dialer/common/EinkUi.java
+new file mode 100644
+index 0000000..6bb49d5
+--- /dev/null
++++ b/java/com/android/dialer/common/EinkUi.java
+@@ -0,0 +1,91 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.dialer.common;
++
++import android.content.res.ColorStateList;
++import android.content.res.Resources;
++import android.graphics.Color;
++import android.graphics.drawable.GradientDrawable;
++import android.util.Log;
++import android.util.TypedValue;
++import android.widget.ImageView;
++
++import com.android.dialer.R;
++
++/**
++ * Colours for e-ink panels (debug.sysui.eink_palette=1, the property SystemUI uses for its
++ * two-tone palette). Such a panel shows pure black and white; the palette turns the light half
++ * of every tonal colour into paper and the dark half into ink, and anything else (reds, greens,
++ * greys) becomes a dither. So nothing here may depend on a colour's hue or on a tonal shade that
++ * carries white text: every foreground is ink or paper on the opposite one.
++ *
++ * <p>Paper is the colour Dialer's background really gets (dialer_background_color, a light
++ * neutral shade by day and neutral1_900 at night), snapped to black or white, and ink is the
++ * other one. The palette decides that, not the night mode: today it makes the background white
++ * in dark mode too. The in-call screen is white on black whatever the mode.
++ */
++public final class EinkUi {
++
++  public static final boolean ENABLED = readProperty();
++
++  private EinkUi() {}
++
++  private static boolean readProperty() {
++    try {
++      return (Boolean)
++          Class.forName("android.os.SystemProperties")
++              .getMethod("getBoolean", String.class, boolean.class)
++              .invoke(null, "debug.sysui.eink_palette", false);
++    } catch (ReflectiveOperationException | RuntimeException e) {
++      Log.w("EinkUi", "Unable to read the e-ink property", e);
++      return false;
++    }
++  }
++
++  /** The colour of plain surfaces: Dialer's background, black or white. */
++  public static int paper(Resources res) {
++    int background = res.getColor(R.color.dialer_background_color, null);
++    double luminance =
++        0.299 * Color.red(background) + 0.587 * Color.green(background)
++            + 0.114 * Color.blue(background);
++    return luminance >= 128 ? Color.WHITE : Color.BLACK;
++  }
++
++  /** The colour of text, icons and outlines on the background. */
++  public static int ink(Resources res) {
++    return paper(res) == Color.WHITE ? Color.BLACK : Color.WHITE;
++  }
++
++  public static int dp(Resources res, float dp) {
++    return Math.round(
++        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, res.getDisplayMetrics()));
++  }
++
++  /**
++   * A round call button (end call, answer, decline): a white disc with a black ring and a black
++   * icon instead of a red or green disc. It reads on the black in-call screen (the disc) and on a
++   * white dialpad sheet (the ring); the icon tells the buttons apart.
++   */
++  public static void styleRoundButton(ImageView button) {
++    Resources res = button.getResources();
++    GradientDrawable disc = new GradientDrawable();
++    disc.setShape(GradientDrawable.OVAL);
++    disc.setColor(Color.WHITE);
++    disc.setStroke(dp(res, 2), Color.BLACK);
++    button.setBackground(disc);
++    button.setImageTintList(ColorStateList.valueOf(Color.BLACK));
++  }
++
++  /** A ring in the ink colour around a transparent rounded rectangle (a selection marker). */
++  public static GradientDrawable outline(Resources res, float radiusPx) {
++    GradientDrawable ring = new GradientDrawable();
++    ring.setShape(GradientDrawable.RECTANGLE);
++    ring.setCornerRadius(radiusPx);
++    ring.setColor(Color.TRANSPARENT);
++    ring.setStroke(dp(res, 2), ink(res));
++    return ring;
++  }
++}
+diff --git a/java/com/android/dialer/dialpadview/DialpadFragment.java b/java/com/android/dialer/dialpadview/DialpadFragment.java
+index e8f45f0..1acfe82 100644
+--- a/java/com/android/dialer/dialpadview/DialpadFragment.java
++++ b/java/com/android/dialer/dialpadview/DialpadFragment.java
+@@ -25,6 +25,7 @@ import android.content.ContentResolver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
++import android.content.res.ColorStateList;
+ import android.content.res.Configuration;
+ import android.content.res.Resources;
+ import android.database.Cursor;
+@@ -84,6 +85,7 @@ import com.android.dialer.animation.AnimUtils.AnimationCallback;
+ import com.android.dialer.callintent.CallInitiationType;
+ import com.android.dialer.callintent.CallIntentBuilder;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.FragmentUtils;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.common.concurrent.DialerExecutor;
+@@ -718,6 +720,12 @@ public class DialpadFragment extends Fragment
+     floatingActionButtonController.changeIcon(
+         getContext(), iconId, res.getString(R.string.description_dial_button));
+     floatingActionButtonController.changeIconColor(getContext(), R.color.dialer_call_icon_color);
++    if (EinkUi.ENABLED) {
++      // E-ink: the green call button is a dark grey dither with a white icon. Ink with a paper
++      // icon instead.
++      floatingActionButton.setBackgroundTintList(ColorStateList.valueOf(EinkUi.ink(res)));
++      floatingActionButton.setImageTintList(ColorStateList.valueOf(EinkUi.paper(res)));
++    }
+ 
+     // if the mToneGenerator creation fails, just continue without it.  It is
+     // a local audio signal, and is not as important as the dtmf tone itself.
+diff --git a/java/com/android/dialer/lettertile/LetterTileDrawable.java b/java/com/android/dialer/lettertile/LetterTileDrawable.java
+index bfd51b8..d7e9b36 100644
+--- a/java/com/android/dialer/lettertile/LetterTileDrawable.java
++++ b/java/com/android/dialer/lettertile/LetterTileDrawable.java
+@@ -38,6 +38,7 @@ import androidx.annotation.Nullable;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ 
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
+@@ -102,6 +103,10 @@ public class LetterTileDrawable extends Drawable {
+   private final int spamColor;
+   private final int defaultColor;
+   private final int tileFontColor;
++  /** E-ink: every tile is ink with a paper letter or icon, whatever the contact (see draw). */
++  private final int einkTileColor;
++  private final int einkFontColor;
++  private final float einkRingWidth;
+   private final float letterToTileRatio;
+   @NonNull private final Drawable defaultPersonAvatar;
+   @NonNull private final Drawable defaultBusinessAvatar;
+@@ -124,6 +129,9 @@ public class LetterTileDrawable extends Drawable {
+     spamColor = res.getColor(R.color.spam_contact_background, null);
+     defaultColor = res.getColor(R.color.letter_tile_default_color, null);
+     tileFontColor = res.getColor(R.color.letter_tile_font_color, null);
++    einkTileColor = EinkUi.ink(res);
++    einkFontColor = EinkUi.paper(res);
++    einkRingWidth = EinkUi.dp(res, 1.5f);
+     letterToTileRatio = res.getFraction(R.dimen.letter_to_tile_ratio, 1, 1);
+     defaultPersonAvatar = res.getDrawable(R.drawable.quantum_ic_person_vd_theme_24, null);
+     defaultBusinessAvatar = res.getDrawable(R.drawable.quantum_ic_business_vd_theme_24, null);
+@@ -195,14 +203,28 @@ public class LetterTileDrawable extends Drawable {
+   }
+ 
+   private void drawLetterTile(final Canvas canvas) {
++    // E-ink: the tile colours (system accent shades 300-600, a light grey, a red) become paper
++    // or a dither on the panel, and the letter is white, so half the contacts had a blank
++    // avatar. Every tile is ink with a paper letter instead; a circle also gets a paper ring,
++    // which is lost on a paper background and outlines the tile on an ink one (the in-call
++    // screen).
++    final boolean eink = EinkUi.ENABLED;
+     // Draw background color.
+-    paint.setColor(color);
++    paint.setColor(eink ? einkTileColor : color);
+ 
+     final Rect bounds = getBounds();
+     final int minDimension = Math.min(bounds.width(), bounds.height());
+ 
+     if (isCircle) {
+       canvas.drawCircle(bounds.centerX(), bounds.centerY(), minDimension / 2, paint);
++      if (eink) {
++        paint.setStyle(Paint.Style.STROKE);
++        paint.setStrokeWidth(einkRingWidth);
++        paint.setColor(einkFontColor);
++        canvas.drawCircle(
++            bounds.centerX(), bounds.centerY(), (minDimension - einkRingWidth) / 2, paint);
++        paint.setStyle(Paint.Style.FILL);
++      }
+     } else {
+       canvas.drawRect(bounds, paint);
+     }
+@@ -216,7 +238,7 @@ public class LetterTileDrawable extends Drawable {
+       paint.setTextSize(scale * letterToTileRatio * minDimension);
+       paint.getTextBounds(firstChar, 0, 1, rect);
+       paint.setTypeface(Typeface.create("@*android:string/config_bodyFontFamily", Typeface.NORMAL));
+-      paint.setColor(tileFontColor);
++      paint.setColor(eink ? einkFontColor : tileFontColor);
+ 
+       // Draw the letter in the canvas, vertically shifted up or down by the user-defined
+       // offset
+@@ -235,6 +257,10 @@ public class LetterTileDrawable extends Drawable {
+             "Unable to find drawable for contact type " + contactType);
+       }
+ 
++      if (eink) {
++        // The icons are white; mutate so other tiles sharing them keep their tint.
++        drawable.mutate().setTint(einkFontColor);
++      }
+       drawable.setBounds(getScaledBounds(scale, offset));
+       drawable.draw(canvas);
+     }
+diff --git a/java/com/android/dialer/main/impl/bottomnav/BottomNavItem.java b/java/com/android/dialer/main/impl/bottomnav/BottomNavItem.java
+index 7cc457a..73cf9f1 100644
+--- a/java/com/android/dialer/main/impl/bottomnav/BottomNavItem.java
++++ b/java/com/android/dialer/main/impl/bottomnav/BottomNavItem.java
+@@ -36,6 +36,7 @@ import androidx.annotation.StringRes;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.MathUtil;
+ import com.android.dialer.util.DialerUtils;
+ import com.android.incallui.answer.impl.utils.Interpolators;
+@@ -66,7 +67,14 @@ final class BottomNavItem extends LinearLayout {
+   protected void onFinishInflate() {
+     super.onFinishInflate();
+     activeIndicatorView = findViewById(R.id.active_indicator);
+-    activeIndicatorView.setBackgroundResource(R.drawable.pill);
++    if (EinkUi.ENABLED) {
++      // E-ink: the pill (system_accent2_200) is paper, so the selected tab had no marker. An ink
++      // ring around the selected icon instead.
++      activeIndicatorView.setBackground(
++          EinkUi.outline(getResources(), EinkUi.dp(getResources(), 128)));
++    } else {
++      activeIndicatorView.setBackgroundResource(R.drawable.pill);
++    }
+     image = findViewById(R.id.bottom_nav_item_image);
+     text = findViewById(R.id.bottom_nav_item_text);
+     notificationBadge = findViewById(R.id.notification_badge);
+diff --git a/java/com/android/dialer/widget/LinearColorBar.java b/java/com/android/dialer/widget/LinearColorBar.java
+index 6aa996e..652dc2e 100644
+--- a/java/com/android/dialer/widget/LinearColorBar.java
++++ b/java/com/android/dialer/widget/LinearColorBar.java
+@@ -28,6 +28,7 @@ import android.util.AttributeSet;
+ import android.widget.LinearLayout;
+ 
+ import com.android.dialer.R;
++import com.android.dialer.common.EinkUi;
+ 
+ public class LinearColorBar extends LinearLayout {
+   private float mFirstRatio;
+@@ -44,6 +45,8 @@ public class LinearColorBar extends LinearLayout {
+   final Rect mRect = new Rect();
+   final Paint mPaint = new Paint();
+   final Path mClipPath = new Path();
++  /** E-ink: the bar's outline (see the constructor); null otherwise. */
++  private Paint mOutlinePaint;
+ 
+   int mLineWidth;
+ 
+@@ -74,6 +77,22 @@ public class LinearColorBar extends LinearLayout {
+     a.recycle();
+ 
+     mPaint.setStyle(Paint.Style.FILL);
++
++    if (EinkUi.ENABLED) {
++      // E-ink: the blue, green, red and orange parts and the grey track are dithers of nearly
++      // the same grey. The calls are ink, the rest paper, and the bar has an ink outline; the
++      // numbers beside it give the split by call type.
++      int ink = EinkUi.ink(getResources());
++      mBlueColor = ink;
++      mGreenColor = ink;
++      mRedColor = ink;
++      mOrangeColor = ink;
++      mBackgroundColor = EinkUi.paper(getResources());
++      mOutlinePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++      mOutlinePaint.setStyle(Paint.Style.STROKE);
++      mOutlinePaint.setStrokeWidth(EinkUi.dp(getResources(), 1));
++      mOutlinePaint.setColor(ink);
++    }
+   }
+ 
+   public void setRatios(float blue, float green, float red, float orange) {
+@@ -163,5 +182,12 @@ public class LinearColorBar extends LinearLayout {
+     }
+ 
+     canvas.restoreToCount(saveCount);
++
++    if (mOutlinePaint != null) {
++      float half = mOutlinePaint.getStrokeWidth() / 2;
++      float h = getHeight() - 2 * half;
++      canvas.drawRoundRect(
++          half, half, getWidth() - half, getHeight() - half, h / 2, h / 2, mOutlinePaint);
++    }
+   }
+ }
+diff --git a/java/com/android/incallui/StatusBarNotifier.java b/java/com/android/incallui/StatusBarNotifier.java
+index 86c777a..7ac8daa 100644
+--- a/java/com/android/incallui/StatusBarNotifier.java
++++ b/java/com/android/incallui/StatusBarNotifier.java
+@@ -42,7 +42,9 @@ import android.content.res.Resources;
+ import android.graphics.Bitmap;
+ import android.graphics.drawable.BitmapDrawable;
+ import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
+ import android.graphics.drawable.Icon;
++import android.graphics.drawable.LayerDrawable;
+ import android.media.AudioAttributes;
+ import android.net.Uri;
+ import android.os.Trace;
+@@ -69,6 +71,7 @@ import com.android.contacts.common.ContactsUtils;
+ import com.android.contacts.common.ContactsUtils.UserType;
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.contactphoto.BitmapUtil;
+ import com.android.dialer.contacts.ContactsComponent;
+@@ -593,6 +596,13 @@ public class StatusBarNotifier
+     if (call.isSpam()) {
+       Drawable drawable = ResourcesCompat.getDrawable(resources, R.drawable.blocked_contact,
+               context.getTheme());
++      if (EinkUi.ENABLED) {
++        // E-ink: the red disc is a dither; ink with a paper icon, like every other avatar.
++        drawable = drawable.mutate();
++        LayerDrawable layers = (LayerDrawable) drawable;
++        ((GradientDrawable) layers.getDrawable(0)).setColor(EinkUi.ink(resources));
++        layers.getDrawable(1).setTint(EinkUi.paper(resources));
++      }
+       largeIcon = DrawableConverter.drawableToBitmap(drawable);
+     }
+     Trace.endSection();
+@@ -731,6 +741,10 @@ public class StatusBarNotifier
+         new SpannableString(
+             context.getString(
+                 R.string.notification_incoming_call_mutli_sim, phoneAccount.getLabel()));
++    if (EinkUi.ENABLED) {
++      // E-ink: the SIM's highlight colour is a grey dither or paper on the panel.
++      return string;
++    }
+     int accountStart = string.toString().lastIndexOf(phoneAccount.getLabel().toString());
+     int accountEnd = accountStart + phoneAccount.getLabel().length();
+ 
+@@ -762,6 +776,10 @@ public class StatusBarNotifier
+ 
+   private Spannable getActionText(@StringRes int stringRes, @ColorRes int colorRes) {
+     Spannable spannable = new SpannableString(context.getText(stringRes));
++    if (EinkUi.ENABLED) {
++      // E-ink: green and red text is black in light mode and vanishes in dark mode.
++      return spannable;
++    }
+     // This will only work for cases where the Notification.Builder has a fullscreen intent set
+     // Notification.Builder that does not have a full screen intent will take the color of the
+     // app and the following leads to a no-op.
+diff --git a/java/com/android/incallui/ThemeColorManager.java b/java/com/android/incallui/ThemeColorManager.java
+index 1b73354..1fd7b27 100644
+--- a/java/com/android/incallui/ThemeColorManager.java
++++ b/java/com/android/incallui/ThemeColorManager.java
+@@ -19,6 +19,7 @@ package com.android.incallui;
+ import static android.telecom.PhoneAccount.NO_HIGHLIGHT_COLOR;
+ 
+ import android.content.Context;
++import android.graphics.Color;
+ 
+ import androidx.annotation.ColorInt;
+ import androidx.annotation.Nullable;
+@@ -26,6 +27,7 @@ import androidx.annotation.Nullable;
+ import com.android.contacts.common.util.MaterialColorMapUtils;
+ import com.android.contacts.common.util.MaterialColorMapUtils.MaterialPalette;
+ import com.android.dialer.R;
++import com.android.dialer.common.EinkUi;
+ import com.android.incallui.call.DialerCall;
+ 
+ /**
+@@ -72,6 +74,19 @@ public class ThemeColorManager {
+ 
+     primaryColor = palette.mPrimaryColor;
+     secondaryColor = palette.mSecondaryColor;
++
++    if (EinkUi.ENABLED) {
++      // E-ink: the window is a gradient from system_accent1_600 over 500 to 400 (translucent
++      // reds for spam) behind white text and icons. The two-tone palette makes 400 paper, so
++      // the lower half (answer hints, call buttons, end call) was white on a grey-to-white
++      // dither. Solid ink instead, the same for every call; spam calls say so in text.
++      primaryColor = Color.BLACK;
++      secondaryColor = Color.BLACK;
++      backgroundColorTop = Color.BLACK;
++      backgroundColorMiddle = Color.BLACK;
++      backgroundColorBottom = Color.BLACK;
++      backgroundColorSolid = Color.BLACK;
++    }
+   }
+ 
+   @ColorInt
+diff --git a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
+index e4b8c4b..039c5ac 100644
+--- a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
++++ b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
+@@ -26,6 +26,7 @@ import android.animation.ValueAnimator;
+ import android.annotation.SuppressLint;
+ import android.content.Context;
+ import android.content.res.ColorStateList;
++import android.graphics.Color;
+ import android.graphics.PorterDuff.Mode;
+ import android.graphics.drawable.Drawable;
+ import android.os.Bundle;
+@@ -56,6 +57,7 @@ import androidx.interpolator.view.animation.LinearOutSlowInInterpolator;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.DpUtil;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.common.MathUtil;
+ import com.android.dialer.util.DrawableConverter;
+@@ -440,9 +442,13 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+     // Animate puck color
+     @ColorInt
+     int destPuckColor =
+-        getContext()
+-            .getColor(
+-                isAcceptingFlow ? R.color.call_accept_background : R.color.call_hangup_background);
++        EinkUi.ENABLED
++            ? Color.BLACK
++            : getContext()
++                .getColor(
++                    isAcceptingFlow
++                        ? R.color.call_accept_background
++                        : R.color.call_hangup_background);
+     destPuckColor =
+         ColorUtils.setAlphaComponent(destPuckColor, (int) (0xFF * positiveAdjustedProgress));
+     contactPuckBackground.setBackgroundTintList(ColorStateList.valueOf(destPuckColor));
+@@ -464,7 +470,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+     @ColorInt
+     int iconColor =
+         ColorUtils.setAlphaComponent(
+-            contactPuckIcon.getContext().getColor(R.color.incoming_answer_icon),
++            answerIconColor(),
+             (int) (0xFF * (1 - iconProgress)));
+     contactPuckIcon.setImageTintList(ColorStateList.valueOf(iconColor));
+ 
+@@ -483,6 +489,15 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+     Trace.endSection();
+   }
+ 
++  /**
++   * The puck's call icon. E-ink: black, not green (a grey dither on the white puck); the puck
++   * also fills with black, not green or red, while it is dragged.
++   */
++  @ColorInt
++  private int answerIconColor() {
++    return EinkUi.ENABLED ? Color.BLACK : getContext().getColor(R.color.incoming_answer_icon);
++  }
++
+   private void startSwipeToAnswerSwipeAnimation() {
+     LogUtil.i("FlingUpDownMethod.startSwipeToAnswerSwipeAnimation", "Start swipe animation.");
+     resetTouchState();
+@@ -504,8 +519,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+     contactPuckBackground.animate().scaleY(1 /* scaleY */);
+     contactPuckBackground.setBackgroundTintList(null);
+     contactPuckBackground.setColorFilter(null);
+-    contactPuckIcon.setImageTintList(
+-        ColorStateList.valueOf(getContext().getColor(R.color.incoming_answer_icon)));
++    contactPuckIcon.setImageTintList(ColorStateList.valueOf(answerIconColor()));
+     contactPuckIcon.animate().rotation(0);
+ 
+     getParent().resetAnswerProgress();
+diff --git a/java/com/android/incallui/answer/impl/answermethod/TwoButtonMethod.java b/java/com/android/incallui/answer/impl/answermethod/TwoButtonMethod.java
+index ba59691..2842a09 100644
+--- a/java/com/android/incallui/answer/impl/answermethod/TwoButtonMethod.java
++++ b/java/com/android/incallui/answer/impl/answermethod/TwoButtonMethod.java
+@@ -32,6 +32,7 @@ import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.View.OnClickListener;
+ import android.view.ViewGroup;
++import android.widget.ImageView;
+ import android.widget.TextView;
+ 
+ import androidx.annotation.FloatRange;
+@@ -40,6 +41,7 @@ import androidx.annotation.Nullable;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.LogUtil;
+ import com.android.incallui.answer.impl.answermethod.FlingUpDownTouchHandler.OnProgressChangedListener;
+ import com.android.incallui.util.AccessibilityUtil;
+@@ -98,6 +100,11 @@ public class TwoButtonMethod extends AnswerMethod
+ 
+     answerButton.setOnClickListener(this);
+     declineButton.setOnClickListener(this);
++    if (EinkUi.ENABLED) {
++      // E-ink: green and red discs are grey dithers on the panel; the icons tell them apart.
++      EinkUi.styleRoundButton((ImageView) answerButton);
++      EinkUi.styleRoundButton((ImageView) declineButton);
++    }
+ 
+     if (AccessibilityUtil.isTouchExplorationEnabled(getContext())) {
+       /* Falsing already handled by AccessibilityManager */
+diff --git a/java/com/android/incallui/incall/impl/InCallFragment.java b/java/com/android/incallui/incall/impl/InCallFragment.java
+index ed194f4..58dfadb 100644
+--- a/java/com/android/incallui/incall/impl/InCallFragment.java
++++ b/java/com/android/incallui/incall/impl/InCallFragment.java
+@@ -51,6 +51,7 @@ import androidx.fragment.app.FragmentTransaction;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.FragmentUtils;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.multimedia.MultimediaData;
+@@ -198,6 +199,10 @@ public class InCallFragment extends Fragment
+ 
+     endCallButton = view.findViewById(R.id.incall_end_call);
+     endCallButton.setOnClickListener(this);
++    if (EinkUi.ENABLED) {
++      // E-ink: a red disc is a grey dither on the panel; see EinkUi.styleRoundButton.
++      EinkUi.styleRoundButton((ImageView) endCallButton);
++    }
+ 
+     if (ContextCompat.checkSelfPermission(getContext(), permission.READ_PHONE_STATE)
+         != PackageManager.PERMISSION_GRANTED) {
+diff --git a/java/com/android/incallui/video/impl/SurfaceViewVideoCallFragment.java b/java/com/android/incallui/video/impl/SurfaceViewVideoCallFragment.java
+index 3490dca..a0ed0a8 100644
+--- a/java/com/android/incallui/video/impl/SurfaceViewVideoCallFragment.java
++++ b/java/com/android/incallui/video/impl/SurfaceViewVideoCallFragment.java
+@@ -41,6 +41,7 @@ import android.view.animation.AccelerateDecelerateInterpolator;
+ import android.view.animation.Interpolator;
+ import android.widget.FrameLayout;
+ import android.widget.ImageButton;
++import android.widget.ImageView;
+ import android.widget.TextView;
+ 
+ import androidx.activity.result.ActivityResultLauncher;
+@@ -54,6 +55,7 @@ import androidx.interpolator.view.animation.LinearOutSlowInInterpolator;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.FragmentUtils;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.util.PermissionsUtil;
+@@ -201,6 +203,10 @@ public class SurfaceViewVideoCallFragment extends Fragment
+     remoteVideoOff = view.findViewById(R.id.videocall_remote_video_off);
+     remoteVideoOff.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+     endCallButton = view.findViewById(R.id.videocall_end_call);
++    if (EinkUi.ENABLED) {
++      // E-ink: a red disc is a grey dither on the panel; see EinkUi.styleRoundButton.
++      EinkUi.styleRoundButton((ImageView) endCallButton);
++    }
+     endCallButton.setOnClickListener(this);
+     previewSurfaceView = view.findViewById(R.id.videocall_video_preview);
+     previewSurfaceView.setZOrderMediaOverlay(true);
+diff --git a/java/com/android/incallui/video/impl/VideoCallFragment.java b/java/com/android/incallui/video/impl/VideoCallFragment.java
+index 3b11743..b04b0d3 100644
+--- a/java/com/android/incallui/video/impl/VideoCallFragment.java
++++ b/java/com/android/incallui/video/impl/VideoCallFragment.java
+@@ -63,6 +63,7 @@ import androidx.interpolator.view.animation.LinearOutSlowInInterpolator;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.FragmentUtils;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.util.PermissionsUtil;
+@@ -254,6 +255,10 @@ public class VideoCallFragment extends Fragment
+     remoteVideoOff.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+     remoteOffBlurredImageView = view.findViewById(R.id.videocall_remote_off_blurred_image_view);
+     endCallButton = view.findViewById(R.id.videocall_end_call);
++    if (EinkUi.ENABLED) {
++      // E-ink: a red disc is a grey dither on the panel; see EinkUi.styleRoundButton.
++      EinkUi.styleRoundButton((ImageView) endCallButton);
++    }
+     endCallButton.setOnClickListener(this);
+     previewTextureView = view.findViewById(R.id.videocall_video_preview);
+     previewTextureView.setClipToOutline(true);
+-- 
+2.50.1 (Apple Git-155)
+

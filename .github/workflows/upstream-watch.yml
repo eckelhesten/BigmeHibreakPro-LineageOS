@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
       - id: diff
         env:
-          BRANCH: ${{ vars.LINEAGE_BRANCH || 'lineage-23.2' }}
+          LINEAGE_BRANCH: ${{ vars.LINEAGE_BRANCH || 'lineage-23.2' }}
           LAST: ${{ vars.LAST_UPSTREAM_STATE }}
           HAS_VARS_TOKEN: ${{ secrets.VARS_TOKEN != '' }}
         run: |
@@ -30,33 +30,19 @@ jobs:
           # Checked before the paid build: without it the state is never recorded and every week
           # builds again.
           [ "$HAS_VARS_TOKEN" = true ] || { echo "::error::secret VARS_TOKEN (variables:write) is not set"; exit 1; }
-          state="self=$(git rev-parse --short=12 HEAD);"
-          # Every repository under patches/ (Launcher3 is LineageOS's Trebuchet).
-          for r in \
-            android_build \
-            android_external_roboto-fonts \
-            android_frameworks_base \
-            android_frameworks_libs_systemui \
-            android_frameworks_native \
-            android_frameworks_opt_telephony \
-            android_hardware_interfaces \
-            android_packages_apps_Trebuchet \
-            android_packages_apps_Twelve \
-            android_packages_modules_Bluetooth \
-            android_packages_modules_Connectivity \
-            android_packages_overlays_Lineage \
-            android_system_sepolicy \
-            android_vendor_lineage; do
-            line=$(git ls-remote "https://github.com/LineageOS/$r" "refs/heads/$BRANCH")
-            sha=${line%%$'\t'*}
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected ls-remote output for $r ($BRANCH): $line"; exit 1; }
-            state+="$r=${sha:0:12};"
-          done
+          # Every patched path as LineageOS's manifest resolves it (the same lookup as
+          # patch-check), plus build/make; and the manifest itself (AOSP tag bumps).
+          state="self=$(git rev-parse --short=12 HEAD);$(scripts/ci/check-patches.sh --state build/make)"
           echo "state: $state"
           echo "state=$state" >> "$GITHUB_OUTPUT"
           if [[ "$state" != "$LAST" ]]; then
             echo changed=true >> "$GITHUB_OUTPUT"
           fi
+      - name: Patches apply (before paying for a build)
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          LINEAGE_BRANCH: ${{ vars.LINEAGE_BRANCH || 'lineage-23.2' }}
+        run: scripts/ci/check-patches.sh
 
   build:
     needs: check

@@ -61,6 +61,20 @@ The steps are the ones `scripts/build/buildserver-pipeline.sh` runs:
 Run `m installclean` before switching flavour in the same tree, or apps from the previous one end
 up in the images (`scripts/build/buildserver-build.sh` does this for you).
 
+## Keeping the patches current
+
+- `scripts/ci/check-patches.sh` applies every series to the tip of LineageOS without a build
+  (~4 min, no server): each patched path is looked up in LineageOS's manifest (repository and
+  branch, or the AOSP tag for `external/roboto-fonts`), cloned shallow and patched with
+  `git am --3way`. Per patch: `ok`, `3way` (applies only by merging, the context moved: refresh
+  it) or `FAILED` (exit status 1). `STRICT=1` also fails on `3way`.
+- `.github/workflows/patch-check.yml` runs it daily and on every change to `patches/`; a failed
+  run is mailed by GitHub. `upstream-watch.yml` (weekly, a paid build, disabled at the moment)
+  takes its list of repositories from the same lookup and runs the check before building.
+- To refresh a series: clone the project at its LineageOS branch (as `out/src/`), `git am --3way`
+  the series, fix the patch that stops, `git am --continue`, then `git format-patch` the series
+  back into `patches/<path>/`.
+
 ## Checks and release packages
 
 - `scripts/ci/check-release-build.sh` checks that every APK, APEX and SELinux certificate uses

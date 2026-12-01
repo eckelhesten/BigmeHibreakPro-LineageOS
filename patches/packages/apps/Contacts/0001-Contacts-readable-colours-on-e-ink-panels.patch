@@ -1,0 +1,452 @@
+From 5226704407038e41ed3ce9e8352ad0775958f901 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Mon, 30 Nov 2026 21:54:05 +0100
+Subject: [PATCH] Contacts: readable colours on e-ink panels
+
+With debug.sysui.eink_palette=1 (the property SystemUI uses for its
+two-tone palette) the light half of every tonal colour is paper and the
+dark half ink, and other colours become dithered greys. Contacts drew
+white text and icons on several of them:
+
+- letter tiles: letter_tile_colors[hash % 12] (accent shades 300-600)
+  or a light grey, with a white letter or a 54% white figure, so half
+  the contacts had a blank avatar. Every tile is ink with a solid paper
+  letter or figure (a circle also gets a paper ring); a rectangular
+  tile is a header under white text and stays black in dark mode;
+- the contact card took its header, status bar and icon colours from
+  the tile colour nearest the photo's hue, so for half the contacts it
+  was white on white: name, call and message icons and the menu gone.
+  The header and status bar are black, the cards' icons and titles ink;
+  the editor's default photo likewise;
+- the grey scrims behind the contact card and the navigation drawer:
+  none; the drawer gets an ink line along its edge and an ink ring
+  marks the current view (the stock light grey was paper).
+
+Ink and paper come from the page colour the app really gets (EinkUi),
+snapped to black or white: the palette, not the night mode, decides
+it, and today it makes the page white in dark mode too.
+
+Change-Id: I90cc8296cf4b78ff619f198c8a450113e05b9442
+---
+ .../contacts/activities/PeopleActivity.java   | 10 ++
+ .../contacts/drawer/DrawerAdapter.java        | 19 +++-
+ .../contacts/editor/EditorUiUtils.java        |  6 +-
+ .../lettertiles/LetterTileDrawable.java       | 51 +++++++++-
+ .../quickcontact/QuickContactActivity.java    | 15 ++-
+ src/com/android/contacts/util/EinkUi.java     | 97 +++++++++++++++++++
+ .../contacts/util/MaterialColorMapUtils.java  | 16 +++
+ 7 files changed, 207 insertions(+), 7 deletions(-)
+ create mode 100644 src/com/android/contacts/util/EinkUi.java
+
+diff --git a/src/com/android/contacts/activities/PeopleActivity.java b/src/com/android/contacts/activities/PeopleActivity.java
+index 62dc48e..35f62f0 100644
+--- a/src/com/android/contacts/activities/PeopleActivity.java
++++ b/src/com/android/contacts/activities/PeopleActivity.java
+@@ -38,6 +38,7 @@ import android.provider.ContactsContract.Intents;
+ import android.provider.ContactsContract.ProviderStatus;
+ import androidx.annotation.LayoutRes;
+ import androidx.coordinatorlayout.widget.CoordinatorLayout;
++import com.android.contacts.util.EinkUi;
+ import com.google.android.material.snackbar.Snackbar;
+ import androidx.core.content.ContextCompat;
+ import androidx.localbroadcastmanager.content.LocalBroadcastManager;
+@@ -377,6 +378,15 @@ public class PeopleActivity extends AppCompatContactsActivity implements
+         // Set up hamburger button.
+         mDrawerLayout = (DrawerLayout) findViewById(R.id.drawer_layout);
+         mDrawerFragment = (DrawerFragment) getFragmentManager().findFragmentById(R.id.drawer);
++        if (EinkUi.ENABLED) {
++            // E-ink: the scrim behind the open drawer is a grey dither on the panel. None, and
++            // an ink line along the drawer's edge instead.
++            mDrawerLayout.setScrimColor(Color.TRANSPARENT);
++            final View drawer = findViewById(R.id.drawer);
++            if (drawer != null) {
++                drawer.setForeground(EinkUi.drawerEdge(getResources()));
++            }
++        }
+         mToggle = new ContactsActionBarDrawerToggle(this, mDrawerLayout, mToolbar,
+                 R.string.navigation_drawer_open, R.string.navigation_drawer_close);
+         mDrawerLayout.setDrawerListener(mToggle);
+diff --git a/src/com/android/contacts/drawer/DrawerAdapter.java b/src/com/android/contacts/drawer/DrawerAdapter.java
+index f6898b5..c453c5d 100644
+--- a/src/com/android/contacts/drawer/DrawerAdapter.java
++++ b/src/com/android/contacts/drawer/DrawerAdapter.java
+@@ -36,6 +36,7 @@ import com.android.contacts.list.ContactListFilter;
+ import com.android.contacts.model.account.AccountDisplayInfo;
+ import com.android.contacts.model.account.AccountDisplayInfoFactory;
+ import com.android.contacts.profile.ProfileItem;
++import com.android.contacts.util.EinkUi;
+ import com.android.contacts.util.ImplicitIntentsUtil;
+ import com.android.contacts.util.SharedPreferenceUtil;
+ import com.android.contactsbind.HelpUtils;
+@@ -245,6 +246,18 @@ public class DrawerAdapter extends BaseAdapter {
+         throw new IllegalStateException("Unknown drawer item " + drawerItem);
+     }
+ 
++    /**
++     * Marks the drawer's current view. E-ink: the stock light grey (drawer_selected_color) is
++     * paper on the panel, so the current view had no marker; an ink ring instead.
++     */
++    private static void setActivatedItem(View item, boolean activated) {
++        if (EinkUi.ENABLED && item.getTag(R.id.drawer) != Boolean.TRUE) {
++            item.setBackground(EinkUi.activatedBackground(item.getResources()));
++            item.setTag(R.id.drawer, Boolean.TRUE);
++        }
++        item.setActivated(activated);
++    }
++
+     private View getBaseItemView(@LayoutRes int layoutResID, View result,ViewGroup parent) {
+         if (result == null) {
+             result = mInflater.inflate(layoutResID, parent, false);
+@@ -264,7 +277,7 @@ public class DrawerAdapter extends BaseAdapter {
+         final boolean showWelcomeBadge = !SharedPreferenceUtil.isWelcomeCardDismissed(mActivity);
+         newBadge.setVisibility(item.contactsView == ContactsView.ASSISTANT && showWelcomeBadge
+                 ? View.VISIBLE : View.GONE);
+-        result.setActivated(item.contactsView == mSelectedView);
++        setActivatedItem(result, item.contactsView == mSelectedView);
+         updateSelectedStatus(titleView, iconView, item.contactsView == mSelectedView);
+         result.setId(item.id);
+         return result;
+@@ -340,7 +353,7 @@ public class DrawerAdapter extends BaseAdapter {
+         final boolean activated = groupListItem.getGroupId() == mSelectedGroupId &&
+                 mSelectedView == ContactsView.GROUP_VIEW;
+         updateSelectedStatus(title, icon, activated);
+-        result.setActivated(activated);
++        setActivatedItem(result, activated);
+ 
+         result.setTag(groupListItem);
+         result.setContentDescription(
+@@ -369,7 +382,7 @@ public class DrawerAdapter extends BaseAdapter {
+         icon.setImageDrawable(displayableAccount.getIcon());
+ 
+         result.setTag(account);
+-        result.setActivated(activated);
++        setActivatedItem(result, activated);
+         result.setContentDescription(
+                 displayableAccount.getTypeLabel() + " " + item.account.accountName);
+         return result;
+diff --git a/src/com/android/contacts/editor/EditorUiUtils.java b/src/com/android/contacts/editor/EditorUiUtils.java
+index 3dac5bb..d2ddf3f 100644
+--- a/src/com/android/contacts/editor/EditorUiUtils.java
++++ b/src/com/android/contacts/editor/EditorUiUtils.java
+@@ -54,6 +54,7 @@ import com.android.contacts.model.account.AccountDisplayInfo;
+ import com.android.contacts.model.account.AccountInfo;
+ import com.android.contacts.model.dataitem.DataKind;
+ import com.android.contacts.util.ContactPhotoUtils;
++import com.android.contacts.util.EinkUi;
+ import com.android.contacts.util.MaterialColorMapUtils.MaterialPalette;
+ import com.android.contacts.widget.QuickContactImageView;
+ 
+@@ -272,7 +273,10 @@ public class EditorUiUtils {
+ 
+         // Tint it to match the quick contacts
+         if (imageView instanceof QuickContactImageView) {
+-            ((QuickContactImageView) imageView).setTint(materialPalette == null
++            // E-ink: a palette from another app or an older card can be any colour; the
++            // default avatar is white on black (see MaterialColorMapUtils).
++            ((QuickContactImageView) imageView).setTint(
++                    materialPalette == null || EinkUi.ENABLED
+                     ? getDefaultPrimaryAndSecondaryColors(resources).mPrimaryColor
+                     : materialPalette.mPrimaryColor);
+         }
+diff --git a/src/com/android/contacts/lettertiles/LetterTileDrawable.java b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
+index fd299bf..d9b367f 100644
+--- a/src/com/android/contacts/lettertiles/LetterTileDrawable.java
++++ b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
+@@ -21,9 +21,12 @@ import android.content.res.TypedArray;
+ import android.graphics.Bitmap;
+ import android.graphics.BitmapFactory;
+ import android.graphics.Canvas;
++import android.graphics.Color;
+ import android.graphics.ColorFilter;
+ import android.graphics.Paint;
+ import android.graphics.Paint.Align;
++import android.graphics.PorterDuff;
++import android.graphics.PorterDuffColorFilter;
+ import android.graphics.Rect;
+ import android.graphics.Typeface;
+ import android.graphics.drawable.AdaptiveIconDrawable;
+@@ -31,6 +34,7 @@ import android.graphics.drawable.Drawable;
+ import android.text.TextUtils;
+ 
+ import com.android.contacts.R;
++import com.android.contacts.util.EinkUi;
+ 
+ import com.google.common.base.Preconditions;
+ 
+@@ -75,6 +79,15 @@ public class LetterTileDrawable extends Drawable {
+     private int mColor;
+     private Character mLetter = null;
+ 
++    /**
++     * E-ink: every tile is ink with a paper letter or figure, whatever the contact (see
++     * drawLetterTile). A rectangular tile is a header under white text (the contact card, the
++     * editor), so it is black in dark mode too.
++     */
++    private final int mEinkInk;
++    private final int mEinkPaper;
++    private final float mEinkRingWidth;
++
+     public LetterTileDrawable(final Resources res) {
+         if (sColors == null) {
+             sColors = res.obtainTypedArray(R.array.letter_tile_colors);
+@@ -96,6 +109,9 @@ public class LetterTileDrawable extends Drawable {
+         mPaint.setFilterBitmap(true);
+         mPaint.setDither(true);
+         mColor = sDefaultColor;
++        mEinkInk = EinkUi.ink(res);
++        mEinkPaper = EinkUi.paper(res);
++        mEinkRingWidth = EinkUi.dp(res, 1.5f);
+     }
+ 
+     @Override
+@@ -130,14 +146,36 @@ public class LetterTileDrawable extends Drawable {
+ 
+         sPaint.setTextAlign(Align.CENTER);
+         sPaint.setAntiAlias(true);
++        if (EinkUi.ENABLED) {
++            // E-ink: the white figure at 54% is a grey dither; solid in the letter's colour.
++            sPaint.setAlpha(0xFF);
++            sPaint.setColorFilter(
++                    new PorterDuffColorFilter(einkFontColor(), PorterDuff.Mode.SRC_IN));
++            canvas.drawBitmap(bitmap, sRect, destRect, sPaint);
++            sPaint.setColorFilter(null);
++            return;
++        }
+         sPaint.setAlpha(ALPHA);
+ 
+         canvas.drawBitmap(bitmap, sRect, destRect, sPaint);
+     }
+ 
++    private int einkTileColor() {
++        return mIsCircle ? mEinkInk : Color.BLACK;
++    }
++
++    private int einkFontColor() {
++        return mIsCircle ? mEinkPaper : Color.WHITE;
++    }
++
+     private void drawLetterTile(final Canvas canvas) {
++        // E-ink: the tile colours (system accent shades 300-600, a light grey) become paper on
++        // the panel and the letter is white, so half the contacts had a blank avatar. Every tile
++        // is ink with a paper letter instead; a circle also gets a paper ring, which is lost on a
++        // paper background and outlines the tile on an ink one.
++        final boolean eink = EinkUi.ENABLED;
+         // Draw background color.
+-        sPaint.setColor(mColor);
++        sPaint.setColor(eink ? einkTileColor() : mColor);
+ 
+         sPaint.setAlpha(mPaint.getAlpha());
+         final Rect bounds = getBounds();
+@@ -145,6 +183,15 @@ public class LetterTileDrawable extends Drawable {
+ 
+         if (mIsCircle) {
+             canvas.drawCircle(bounds.centerX(), bounds.centerY(), minDimension / 2, sPaint);
++            if (eink) {
++                sPaint.setStyle(Paint.Style.STROKE);
++                sPaint.setStrokeWidth(mEinkRingWidth);
++                sPaint.setColor(einkFontColor());
++                sPaint.setAlpha(mPaint.getAlpha());
++                canvas.drawCircle(bounds.centerX(), bounds.centerY(),
++                        (minDimension - mEinkRingWidth) / 2, sPaint);
++                sPaint.setStyle(Paint.Style.FILL);
++            }
+         } else {
+             canvas.drawRect(bounds, sPaint);
+         }
+@@ -159,7 +206,7 @@ public class LetterTileDrawable extends Drawable {
+             sPaint.setTextSize(mScale * sLetterToTileRatio * minDimension);
+             sPaint.getTextBounds(sFirstChar, 0, 1, sRect);
+             sPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+-            sPaint.setColor(sTileFontColor);
++            sPaint.setColor(eink ? einkFontColor() : sTileFontColor);
+ 
+             // Draw the letter in the canvas, vertically shifted up or down by the user-defined
+             // offset
+diff --git a/src/com/android/contacts/quickcontact/QuickContactActivity.java b/src/com/android/contacts/quickcontact/QuickContactActivity.java
+index eeaf115..e7a8389 100644
+--- a/src/com/android/contacts/quickcontact/QuickContactActivity.java
++++ b/src/com/android/contacts/quickcontact/QuickContactActivity.java
+@@ -158,6 +158,7 @@ import com.android.contacts.quickcontact.ExpandingEntryCardView.EntryTag;
+ import com.android.contacts.quickcontact.ExpandingEntryCardView.ExpandingEntryCardViewListener;
+ import com.android.contacts.quickcontact.WebAddress.ParseException;
+ import com.android.contacts.util.DateUtils;
++import com.android.contacts.util.EinkUi;
+ import com.android.contacts.util.ImageViewDrawableSetter;
+ import com.android.contacts.util.ImplicitIntentsUtil;
+ import com.android.contacts.util.MaterialColorMapUtils;
+@@ -778,7 +779,9 @@ public class QuickContactActivity extends ContactsActivity {
+ 
+         mHasAlreadyBeenOpened = savedInstanceState != null;
+         mIsEntranceAnimationFinished = mHasAlreadyBeenOpened;
+-        mWindowScrim = new ColorDrawable(SCRIM_COLOR);
++        // E-ink: no dimming behind the card (a grey dither on the panel); its black header
++        // already sets it apart from what is behind it.
++        mWindowScrim = new ColorDrawable(EinkUi.ENABLED ? Color.TRANSPARENT : SCRIM_COLOR);
+         mWindowScrim.setAlpha(0);
+         getWindow().setBackgroundDrawable(mWindowScrim);
+ 
+@@ -2316,6 +2319,16 @@ public class QuickContactActivity extends ContactsActivity {
+         updateStatusBarColor();
+ 
+         mColorFilter = new PorterDuffColorFilter(mColorFilterColor, PorterDuff.Mode.SRC_ATOP);
++        if (EinkUi.ENABLED) {
++            // E-ink: the header is black under white text (MaterialColorMapUtils), but the cards'
++            // titles and icons sit on the cards: ink (EinkUi).
++            final int ink = EinkUi.ink(getResources());
++            final PorterDuffColorFilter inkFilter =
++                    new PorterDuffColorFilter(ink, PorterDuff.Mode.SRC_ATOP);
++            mContactCard.setColorAndFilter(ink, inkFilter);
++            mAboutCard.setColorAndFilter(ink, inkFilter);
++            return;
++        }
+         mContactCard.setColorAndFilter(mColorFilterColor, mColorFilter);
+         mAboutCard.setColorAndFilter(mColorFilterColor, mColorFilter);
+     }
+diff --git a/src/com/android/contacts/util/EinkUi.java b/src/com/android/contacts/util/EinkUi.java
+new file mode 100644
+index 0000000..014b4ff
+--- /dev/null
++++ b/src/com/android/contacts/util/EinkUi.java
+@@ -0,0 +1,97 @@
++/*
++ * SPDX-FileCopyrightText: The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.contacts.util;
++
++import android.content.res.Resources;
++import android.graphics.Color;
++import android.graphics.drawable.ColorDrawable;
++import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
++import android.graphics.drawable.LayerDrawable;
++import android.graphics.drawable.StateListDrawable;
++import android.util.Log;
++import android.util.TypedValue;
++import android.view.Gravity;
++
++import com.android.contacts.R;
++
++/**
++ * Colours for e-ink panels (debug.sysui.eink_palette=1, the property SystemUI uses for its
++ * two-tone palette). Such a panel shows pure black and white; the palette turns the light half
++ * of every tonal colour into paper and the dark half into ink, and anything else (reds, greens,
++ * greys, translucent scrims) becomes a dither. So nothing here may depend on a colour's hue or on
++ * a tonal shade that carries white text: every foreground is ink or paper on the opposite one.
++ *
++ * <p>Paper is the colour Contacts' background really gets (background_primary, a light neutral
++ * shade by day and neutral1_900 at night), snapped to black or white, and ink is the other one.
++ * The palette decides that, not the night mode: today it makes the background white in dark
++ * mode too. Headers under white text (the contact card) are black whatever the mode.
++ */
++public final class EinkUi {
++
++    public static final boolean ENABLED = readProperty();
++
++    private EinkUi() {}
++
++    private static boolean readProperty() {
++        try {
++            return (Boolean) Class.forName("android.os.SystemProperties")
++                    .getMethod("getBoolean", String.class, boolean.class)
++                    .invoke(null, "debug.sysui.eink_palette", false);
++        } catch (ReflectiveOperationException | RuntimeException e) {
++            Log.w("EinkUi", "Unable to read the e-ink property", e);
++            return false;
++        }
++    }
++
++    /** The colour of plain surfaces: Contacts' background, black or white. */
++    public static int paper(Resources res) {
++        final int background = res.getColor(R.color.background_primary, null);
++        final double luminance = 0.299 * Color.red(background) + 0.587 * Color.green(background)
++                + 0.114 * Color.blue(background);
++        return luminance >= 128 ? Color.WHITE : Color.BLACK;
++    }
++
++    /** The colour of text, icons and outlines on the background. */
++    public static int ink(Resources res) {
++        return paper(res) == Color.WHITE ? Color.BLACK : Color.WHITE;
++    }
++
++    public static int dp(Resources res, float dp) {
++        return Math.round(TypedValue.applyDimension(
++                TypedValue.COMPLEX_UNIT_DIP, dp, res.getDisplayMetrics()));
++    }
++
++    /**
++     * A navigation drawer's edge, for its foreground: an ink line along its end edge. Without the
++     * dimming scrim (a grey dither on the panel) the drawer's paper would run into the list it
++     * covers.
++     */
++    public static Drawable drawerEdge(Resources res) {
++        LayerDrawable edge = new LayerDrawable(new Drawable[] {new ColorDrawable(ink(res))});
++        edge.setLayerGravity(0, Gravity.END | Gravity.FILL_VERTICAL);
++        edge.setLayerWidth(0, dp(res, 2));
++        return edge;
++    }
++
++    /**
++     * The background of a list item that can be activated (the drawer's current view): an ink
++     * ring around it when activated, nothing otherwise. The stock light grey is paper here.
++     */
++    public static Drawable activatedBackground(Resources res) {
++        GradientDrawable ring = new GradientDrawable();
++        ring.setCornerRadius(dp(res, 8));
++        ring.setColor(Color.TRANSPARENT);
++        ring.setStroke(dp(res, 2), ink(res));
++        int inset = dp(res, 4);
++        LayerDrawable inset4 = new LayerDrawable(new Drawable[] {ring});
++        inset4.setLayerInset(0, inset, inset, inset, inset);
++        StateListDrawable states = new StateListDrawable();
++        states.addState(new int[] {android.R.attr.state_activated}, inset4);
++        states.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));
++        return states;
++    }
++}
+diff --git a/src/com/android/contacts/util/MaterialColorMapUtils.java b/src/com/android/contacts/util/MaterialColorMapUtils.java
+index c1616ce..b5fb066 100644
+--- a/src/com/android/contacts/util/MaterialColorMapUtils.java
++++ b/src/com/android/contacts/util/MaterialColorMapUtils.java
+@@ -19,6 +19,7 @@ package com.android.contacts.util;
+ import android.app.Activity;
+ import android.content.res.Resources;
+ import android.content.res.TypedArray;
++import android.graphics.Color;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ import android.os.Trace;
+@@ -110,6 +111,9 @@ public class MaterialColorMapUtils {
+      * {@param color}.
+      */
+     public MaterialPalette calculatePrimaryAndSecondaryColor(int color) {
++        if (EinkUi.ENABLED) {
++            return EINK_PALETTE;
++        }
+         Trace.beginSection("calculatePrimaryAndSecondaryColor");
+ 
+         final float colorHue = hue(color);
+@@ -133,7 +137,19 @@ public class MaterialColorMapUtils {
+                 sSecondaryColors.getColor(indexBestMatch, 0));
+     }
+ 
++    /**
++     * E-ink: the contact card's header (under white text), status bar and icons take this
++     * palette. The stock one is the letter-tile colour nearest the photo's hue, and the two-tone
++     * palette makes half of those paper: the card was white on white (name, call and message
++     * icons gone) for those contacts.
++     */
++    private static final MaterialPalette EINK_PALETTE =
++            new MaterialPalette(Color.BLACK, Color.BLACK);
++
+     public static MaterialPalette getDefaultPrimaryAndSecondaryColors(Resources resources) {
++        if (EinkUi.ENABLED) {
++            return EINK_PALETTE;
++        }
+         final int primaryColor = resources.getColor(
+                 R.color.quickcontact_default_photo_tint_color);
+         final int secondaryColor = resources.getColor(
+-- 
+2.50.1 (Apple Git-155)
+

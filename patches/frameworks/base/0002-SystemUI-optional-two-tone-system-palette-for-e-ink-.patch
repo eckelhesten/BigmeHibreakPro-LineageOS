@@ -1,15 +1,18 @@
-From 221c84c6f0e3eb0869b81e989ecfba29b53acaa6 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Fri, 13 Nov 2026 15:49:53 +0000
-Subject: [PATCH 2/4] SystemUI: optional two-tone system palette for e-ink
- panels
+Subject: [PATCH] SystemUI: optional two-tone system palette for e-ink panels
 
 With debug.sysui.eink_palette=1, ThemeOverlayController maps every
 system colour role to pure black or white instead of the
 wallpaper-derived Material scheme. Foreground roles (primary, outlines,
 inverse surface, ...) are ink, surfaces and containers are paper, and
-on_X is the opposite of X; tonal palettes split at shade 500. Dark mode
-is the inverse. Unknown roles keep the generated colour.
+on_X is the opposite of X. Dark mode inverts these roles. Tonal palette
+shades (accent1_100, neutral1_900, ...) split at shade 500 in both modes:
+they are lightness levels that apps pick by tone (Dialer, Contacts and
+Messaging use neutral1_900 as their dark-mode page), so inverting them
+made dark-mode pages white with black text. Unknown roles keep the
+generated colour.
 
 E-ink panels render greys by dithering, so the default tonal UI
 (grey shade, grey secondary text, tinted containers) looks washed out
@@ -23,14 +26,14 @@ bleaches anything above ~0.76 to white, so the panel shows no difference.
 
 Change-Id: I4dc26bcd3b108734108ca35cf39ab8a7f5881348
 ---
- .../theme/ThemeOverlayController.java         | 82 ++++++++++++++++++-
- 1 file changed, 79 insertions(+), 3 deletions(-)
+ .../theme/ThemeOverlayController.java         | 95 ++++++++++++++++++-
+ 1 file changed, 92 insertions(+), 3 deletions(-)
 
 diff --git a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
-index c655e648a..19d9ac136 100644
+index c655e648..4c90b5aa 100644
 --- a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
 +++ b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
-@@ -736,17 +736,96 @@ public class ThemeOverlayController implements CoreStartable, Dumpable {
+@@ -736,17 +736,106 @@ public class ThemeOverlayController implements CoreStartable, Dumpable {
  
              if (isFixed) {
                  overlay.setResourceValue(prefix, TYPE_INT_COLOR_ARGB8,
@@ -58,6 +61,8 @@ index c655e648a..19d9ac136 100644
 +     * dither badly on e-ink and make secondary text and inactive states unreadable.
 +     * Roles: foreground (black in light mode), background (white), "on_X" = opposite of X.
 +     * Accent containers count as foreground; surface containers as background.
++     * Tonal palette shades (accent1_100, neutral1_900, ...) are lightness levels, not roles: they
++     * split at shade 500 and are the same in light and dark mode.
 +     * Unknown names keep the generated colour.
 +     */
 +    static final class EinkPalette {
@@ -75,6 +80,10 @@ index c655e648a..19d9ac136 100644
 +        private static final java.util.regex.Pattern ACCENT_CONTAINER = java.util.regex.Pattern
 +                .compile("(primary|secondary|tertiary|error)_(container|fixed|fixed_dim)");
 +
++        /** Tonal palette shades: accent1_500, neutral2_10, ... (0 = white .. 1000 = black). */
++        private static final java.util.regex.Pattern TONAL = java.util.regex.Pattern
++                .compile("(accent|neutral)\\d*_\\d+");
++
 +        private EinkPalette() {}
 +
 +        static int apply(String name, boolean dark, int generated) {
@@ -84,6 +93,10 @@ index c655e648a..19d9ac136 100644
 +            if ("scrim".equals(name) || "shadow".equals(name)) return INK;
 +            Boolean fg = isForeground(name);
 +            if (fg == null) return generated;
++            // Tonal shades keep their lightness in dark mode: apps pick them by tone, e.g.
++            // neutral1_900 as a dark page and accent1_100 as light text on it. Inverting them
++            // made dark-mode pages paper and their text ink.
++            if (TONAL.matcher(name).matches()) return fg ? INK : PAPER;
 +            // Light mode: foreground = ink, background = paper. Dark mode: inverted.
 +            return (fg ^ dark) ? INK : PAPER;
 +        }
@@ -130,6 +143,3 @@ index c655e648a..19d9ac136 100644
      /**
       * Checks if the color scheme in mColorScheme matches the current system palettes.
       *
--- 
-2.43.0
-

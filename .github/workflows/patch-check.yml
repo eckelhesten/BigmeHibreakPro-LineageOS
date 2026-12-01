@@ -1,0 +1,42 @@
+name: patch-check
+
+# Daily and on every change to patches/: does every patch series still apply to the tip of
+# LineageOS? No build and no server (GitHub's runner, ~4 min): scripts/ci/check-patches.sh clones
+# each patched repository as LineageOS's manifest names it and runs `git am --3way` on its series.
+# A series that no longer applies fails the run (GitHub mails the failure); one that only applies
+# by 3-way merge is a warning in the summary: refresh it before it breaks.
+on:
+  schedule: [{ cron: "0 4 * * *" }]
+  push:
+    paths:
+      - "patches/**"
+      - "scripts/ci/check-patches.sh"
+      - ".github/workflows/patch-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply every series to LineageOS
+        env:
+          LINEAGE_BRANCH: ${{ vars.LINEAGE_BRANCH || 'lineage-23.2' }}
+        run: |
+          set -o pipefail
+          scripts/ci/check-patches.sh 2>&1 | tee check.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -v -e '^   ok ' check.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^   3way ' check.log; then
+            echo "::warning::Some patches only apply by 3-way merge; refresh them (see the summary)."
+          fi

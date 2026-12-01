@@ -43,6 +43,51 @@
             <meta-data android:name="com.android.settings.order" android:value="-100" />
         </activity>
 
+        <!-- Refresh screen / Reading mode on/off for Key Mapper, launchers, automation apps:
+             invisible, done in onCreate (ShortcutActivity). -->
+        <activity
+            android:name=".ShortcutActivity$Refresh"
+            android:label="@string/tile_refresh"
+            android:icon="@drawable/ic_shortcut_refresh"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.CREATE_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="org.lineageos.hibreak.parts.action.REFRESH_SCREEN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ShortcutActivity$Reading"
+            android:label="@string/action_eink_mode"
+            android:icon="@drawable/ic_shortcut_reading"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.CREATE_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="org.lineageos.hibreak.parts.action.TOGGLE_READING" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- ReadingToast: only the system uid sends it (KeyHandler, ShortcutActivity) -->
+        <receiver
+            android:name=".ReadingToast$Receiver"
+            android:exported="false" />
+
         <service
             android:name=".WeatherJobService"
             android:exported="false"

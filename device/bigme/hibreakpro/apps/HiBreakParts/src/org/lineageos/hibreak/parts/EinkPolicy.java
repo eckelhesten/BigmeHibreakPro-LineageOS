@@ -136,6 +136,12 @@ class EinkPolicy {
         try {
             ActivityTaskManager.RootTaskInfo info =
                     ActivityTaskManager.getService().getFocusedRootTaskInfo();
+            if (info != null && info.topActivity != null && info.topActivity.getClassName()
+                    .startsWith(ShortcutActivity.class.getName())) {
+                // Invisible and gone in a moment: the app underneath keeps its profile (else an
+                // inverted app would flash normal and back, a Reading app switch twice).
+                return;
+            }
             pkg = (info != null && info.topActivity != null)
                     ? info.topActivity.getPackageName() : null;
         } catch (RemoteException e) {

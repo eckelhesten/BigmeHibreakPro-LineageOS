@@ -225,10 +225,12 @@ public class KeyHandler implements DeviceKeyHandler {
                         // Default <-> Reading.
                         int profile = Eink.clampProfile(Settings.System.getIntForUser(cr,
                                 Keys.EINK_PROFILE, Eink.PROFILE_DEFAULT, UserHandle.USER_SYSTEM));
+                        boolean reading = profile != Eink.PROFILE_READING;
                         Settings.System.putIntForUser(cr, Keys.EINK_PROFILE,
-                                profile == Eink.PROFILE_READING
-                                        ? Eink.PROFILE_DEFAULT : Eink.PROFILE_READING,
+                                reading ? Eink.PROFILE_READING : Eink.PROFILE_DEFAULT,
                                 UserHandle.USER_SYSTEM);
+                        // Say which: people switched by accident without knowing (1.0.8).
+                        ReadingToast.request(mContext, reading);
                     }
                     break;
                 case "frontlight":

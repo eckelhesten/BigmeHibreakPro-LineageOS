@@ -1,4 +1,4 @@
-From cb86e938803a9994e77a81039926cd979fe5d3a6 Mon Sep 17 00:00:00 2001
+From 64eeea6e350b19bc7dae07598d567dc0150aba2a Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Mon, 30 Nov 2026 21:54:05 +0100
 Subject: [PATCH] Dialer: readable colours on e-ink panels
@@ -16,12 +16,17 @@ white text and icons on several of them:
   circle also gets a paper ring, so it shows on the black call screen;
 - the call screen: a gradient from accent1_600 over 500 to 400 behind
   white text, white from the middle down (answer hints, call buttons,
-  end call). Solid black for every call, spam included;
+  end call). Solid black for every call, spam included, and from the
+  first frame: the colours start black instead of 0, which on the first
+  incoming call after Dialer starts left the answer screen transparent
+  (the white wallpaper with only the puck's icon showing) for the whole
+  ring. The account name in "Incoming via <account>" is white on it;
 - the red end-call and decline and the green answer discs (voice and
   video calls, the two-button answer mode): a white disc with a black
   ring and icon, which reads on the black screen and on the white
   dialpad sheet. The answer puck's green icon and its green and red
-  fills while dragged are black;
+  fills while dragged are black, the icon also at rest (the layout
+  tints it green);
 - the dialpad's green call button: ink with a paper icon;
 - the blue, green and red call-type arrows and the red missed-call
   text: the icon and text colours;
@@ -53,13 +58,13 @@ Change-Id: Ie79cd81000ef5a38475a63c835e8174298fd1fa9
  .../main/impl/bottomnav/BottomNavItem.java    | 10 +-
  .../android/dialer/widget/LinearColorBar.java | 26 ++++++
  .../android/incallui/StatusBarNotifier.java   | 18 ++++
- .../android/incallui/ThemeColorManager.java   | 15 +++
- .../impl/answermethod/FlingUpDownMethod.java  | 26 ++++--
+ .../android/incallui/ThemeColorManager.java   | 29 ++++++
+ .../impl/answermethod/FlingUpDownMethod.java  | 28 ++++--
  .../impl/answermethod/TwoButtonMethod.java    |  7 ++
  .../incallui/incall/impl/InCallFragment.java  |  5 +
  .../impl/SurfaceViewVideoCallFragment.java    |  6 ++
  .../video/impl/VideoCallFragment.java         |  5 +
- 17 files changed, 269 insertions(+), 18 deletions(-)
+ 17 files changed, 285 insertions(+), 18 deletions(-)
  create mode 100644 java/com/android/dialer/common/EinkUi.java
 
 diff --git a/java/com/android/dialer/app/res/drawable/switch_track.xml b/java/com/android/dialer/app/res/drawable/switch_track.xml
@@ -545,7 +550,7 @@ index 86c777a..7ac8daa 100644
      // Notification.Builder that does not have a full screen intent will take the color of the
      // app and the following leads to a no-op.
 diff --git a/java/com/android/incallui/ThemeColorManager.java b/java/com/android/incallui/ThemeColorManager.java
-index 1b73354..1fd7b27 100644
+index 1b73354..4f7d67c 100644
 --- a/java/com/android/incallui/ThemeColorManager.java
 +++ b/java/com/android/incallui/ThemeColorManager.java
 @@ -19,6 +19,7 @@ package com.android.incallui;
@@ -564,28 +569,49 @@ index 1b73354..1fd7b27 100644
  import com.android.incallui.call.DialerCall;
  
  /**
-@@ -72,6 +74,19 @@ public class ThemeColorManager {
+@@ -43,6 +45,12 @@ public class ThemeColorManager {
+ 
+   public ThemeColorManager(MaterialColorMapUtils colorMap) {
+     this.colorMap = colorMap;
++    // E-ink: black from the start. The colours are otherwise all 0 until the first call-list
++    // change, and an incoming call's answer screen sets the window background before that: the
++    // first incoming call after Dialer starts got a transparent background (the white wallpaper,
++    // white text and puck on it), and the activity skips the later update while the answer
++    // screen shows, so it stayed white for the whole ring.
++    applyEinkColors();
+   }
+ 
+   public void onForegroundCallChanged(Context context, @Nullable DialerCall newForegroundCall) {
+@@ -72,6 +80,27 @@ public class ThemeColorManager {
  
      primaryColor = palette.mPrimaryColor;
      secondaryColor = palette.mSecondaryColor;
 +
-+    if (EinkUi.ENABLED) {
-+      // E-ink: the window is a gradient from system_accent1_600 over 500 to 400 (translucent
-+      // reds for spam) behind white text and icons. The two-tone palette makes 400 paper, so
-+      // the lower half (answer hints, call buttons, end call) was white on a grey-to-white
-+      // dither. Solid ink instead, the same for every call; spam calls say so in text.
-+      primaryColor = Color.BLACK;
-+      secondaryColor = Color.BLACK;
-+      backgroundColorTop = Color.BLACK;
-+      backgroundColorMiddle = Color.BLACK;
-+      backgroundColorBottom = Color.BLACK;
-+      backgroundColorSolid = Color.BLACK;
++    applyEinkColors();
++  }
++
++  /**
++   * E-ink: the window is a gradient from system_accent1_600 over 500 to 400 (translucent reds
++   * for spam) behind white text and icons. The two-tone palette makes 400 paper, so the lower
++   * half (answer hints, call buttons, end call) was white on a grey-to-white dither. Solid ink
++   * instead, the same for every call; spam calls say so in text. The primary colour only tints
++   * the account name in "Incoming via <account>", which sits on that black: paper, not ink.
++   */
++  private void applyEinkColors() {
++    if (!EinkUi.ENABLED) {
++      return;
 +    }
++    primaryColor = Color.WHITE;
++    secondaryColor = Color.BLACK;
++    backgroundColorTop = Color.BLACK;
++    backgroundColorMiddle = Color.BLACK;
++    backgroundColorBottom = Color.BLACK;
++    backgroundColorSolid = Color.BLACK;
    }
  
    @ColorInt
 diff --git a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
-index e4b8c4b..039c5ac 100644
+index e4b8c4b..4242787 100644
 --- a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
 +++ b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
 @@ -26,6 +26,7 @@ import android.animation.ValueAnimator;
@@ -604,7 +630,16 @@ index e4b8c4b..039c5ac 100644
  import com.android.dialer.common.LogUtil;
  import com.android.dialer.common.MathUtil;
  import com.android.dialer.util.DrawableConverter;
-@@ -440,9 +442,13 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -199,6 +201,8 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+     contactPuckContainer = view.findViewById(R.id.incoming_call_puck_container);
+     contactPuckBackground = (ImageView) view.findViewById(R.id.incoming_call_puck_bg);
+     contactPuckIcon = (ImageView) view.findViewById(R.id.incoming_call_puck_icon);
++    // The layout tints the icon green; until the first drag it was a grey dither on e-ink.
++    contactPuckIcon.setImageTintList(ColorStateList.valueOf(answerIconColor()));
+     swipeToAnswerText = (TextView) view.findViewById(R.id.incoming_swipe_to_answer_text);
+     swipeToRejectText = (TextView) view.findViewById(R.id.incoming_swipe_to_reject_text);
+     incomingDisconnectText = view.findViewById(R.id.incoming_will_disconnect_text);
+@@ -440,9 +444,13 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      // Animate puck color
      @ColorInt
      int destPuckColor =
@@ -621,7 +656,7 @@ index e4b8c4b..039c5ac 100644
      destPuckColor =
          ColorUtils.setAlphaComponent(destPuckColor, (int) (0xFF * positiveAdjustedProgress));
      contactPuckBackground.setBackgroundTintList(ColorStateList.valueOf(destPuckColor));
-@@ -464,7 +470,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -464,7 +472,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      @ColorInt
      int iconColor =
          ColorUtils.setAlphaComponent(
@@ -630,7 +665,7 @@ index e4b8c4b..039c5ac 100644
              (int) (0xFF * (1 - iconProgress)));
      contactPuckIcon.setImageTintList(ColorStateList.valueOf(iconColor));
  
-@@ -483,6 +489,15 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -483,6 +491,15 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      Trace.endSection();
    }
  
@@ -646,7 +681,7 @@ index e4b8c4b..039c5ac 100644
    private void startSwipeToAnswerSwipeAnimation() {
      LogUtil.i("FlingUpDownMethod.startSwipeToAnswerSwipeAnimation", "Start swipe animation.");
      resetTouchState();
-@@ -504,8 +519,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -504,8 +521,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      contactPuckBackground.animate().scaleY(1 /* scaleY */);
      contactPuckBackground.setBackgroundTintList(null);
      contactPuckBackground.setColorFilter(null);

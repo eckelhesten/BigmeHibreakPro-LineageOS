@@ -6,6 +6,9 @@
 
     <string name="tile_refresh">Refresh screen</string>
     <string name="tile_mode">Reading mode</string>
+    <!-- ReadingToast, after a side key or the Reading shortcut -->
+    <string name="toast_reading_on">Reading mode on</string>
+    <string name="toast_reading_off">Reading mode off</string>
     <string name="tile_warmth">Light warmth</string>
     <string name="warmth_value">%1$d%% warm</string>
 

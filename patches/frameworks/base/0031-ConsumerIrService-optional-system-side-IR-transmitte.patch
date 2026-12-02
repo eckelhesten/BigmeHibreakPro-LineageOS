@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Wed, 2 Dec 2026 12:19:47 +0100
+Subject: [PATCH] ConsumerIrService: optional system-side IR transmitter
+
+ro.consumerir.transmitter=<service name> sends every transmit() through
+that binder service instead of the IR HAL (FIRST_CALL_TRANSACTION with
+interface android.hardware.IConsumerIrTransmitter, int carrier, int[]
+pattern). The HiBreak Pro's emitter is a Hongxin HXD019 chip on
+/dev/ctrl that the stock vendor IR HAL does not drive; HiBreakParts
+registers "hibreak_ir" and sends NEC patterns through the chip.
+---
+ .../com/android/server/ConsumerIrService.java | 44 ++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/services/core/java/com/android/server/ConsumerIrService.java b/services/core/java/com/android/server/ConsumerIrService.java
+index 8362079b..df37e256 100644
+--- a/services/core/java/com/android/server/ConsumerIrService.java
++++ b/services/core/java/com/android/server/ConsumerIrService.java
+@@ -25,9 +25,12 @@ import android.content.pm.PackageManager;
+ import android.hardware.IConsumerIrService;
+ import android.hardware.ir.ConsumerIrFreqRange;
+ import android.hardware.ir.IConsumerIr;
++import android.os.IBinder;
++import android.os.Parcel;
+ import android.os.PowerManager;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
++import android.os.SystemProperties;
+ import android.util.Slog;
+ 
+ import com.android.server.utils.LazyJniRegistrar;
+@@ -51,6 +54,14 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+     private final Object mHalLock = new Object();
+     private IConsumerIr mAidlService = null;
+ 
++    // Emitters behind a system-side transmitter instead of an IR HAL, selected by
++    // ro.consumerir.transmitter=<service name>. The service takes FIRST_CALL_TRANSACTION with
++    // TRANSMITTER_DESCRIPTOR, int carrierFrequency, int[] pattern, and replies with no exception
++    // once the pattern is on the air. (HiBreak Pro: the HXD019 IR chip on /dev/ctrl, which the
++    // stock vendor HAL does not drive; HiBreakParts sends NEC patterns through it.)
++    private static final String TRANSMITTER_DESCRIPTOR = "android.hardware.IConsumerIrTransmitter";
++    private final String mTransmitter;
++
+     ConsumerIrService(Context context) {
+         mContext = context;
+         PowerManager pm = (PowerManager)context.getSystemService(
+@@ -58,7 +69,8 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+         mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TAG);
+         mWakeLock.setReferenceCounted(true);
+ 
+-        mHasNativeHal = getHalService();
++        mTransmitter = SystemProperties.get("ro.consumerir.transmitter", "");
++        mHasNativeHal = !mTransmitter.isEmpty() || getHalService();
+ 
+         if (mContext.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CONSUMER_IR)) {
+             if (!mHasNativeHal) {
+@@ -117,7 +129,9 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+ 
+         // Right now there is no mechanism to ensure fair queing of IR requests
+         synchronized (mHalLock) {
+-            if (mAidlService != null) {
++            if (!mTransmitter.isEmpty()) {
++                transmitterTransmit(carrierFrequency, pattern);
++            } else if (mAidlService != null) {
+                 try {
+                     mAidlService.transmit(carrierFrequency, pattern);
+                 } catch (RemoteException ignore) {
+@@ -133,6 +147,28 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+         }
+     }
+ 
++    private void transmitterTransmit(int carrierFrequency, int[] pattern) {
++        IBinder transmitter = ServiceManager.checkService(mTransmitter);
++        if (transmitter == null) {
++            Slog.e(TAG, "IR transmitter " + mTransmitter + " is not running");
++            return;
++        }
++        Parcel data = Parcel.obtain();
++        Parcel reply = Parcel.obtain();
++        try {
++            data.writeInterfaceToken(TRANSMITTER_DESCRIPTOR);
++            data.writeInt(carrierFrequency);
++            data.writeIntArray(pattern);
++            transmitter.transact(IBinder.FIRST_CALL_TRANSACTION, data, reply, 0);
++            reply.readException();
++        } catch (RemoteException | RuntimeException e) {
++            Slog.e(TAG, "Error transmitting through " + mTransmitter, e);
++        } finally {
++            data.recycle();
++            reply.recycle();
++        }
++    }
++
+     @Override
+     @EnforcePermission(TRANSMIT_IR)
+     public int[] getCarrierFrequencies() {
+@@ -141,6 +177,10 @@ public class ConsumerIrService extends IConsumerIrService.Stub {
+         throwIfNoIrEmitter();
+ 
+         synchronized(mHalLock) {
++            if (!mTransmitter.isEmpty()) {
++                // The transmitter's chip picks the carrier itself; accept what apps ask for.
++                return new int[] {30000, 60000};
++            }
+             if (mAidlService != null) {
+                 try {
+                     ConsumerIrFreqRange[] output = mAidlService.getCarrierFreqs();
+-- 
+2.50.1 (Apple Git-155)
+

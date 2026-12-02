@@ -6,7 +6,7 @@ package org.lineageos.hibreak.parts;
 import android.app.Application;
 import android.os.UserHandle;
 
-/** Persistent system-uid process: front light, e-ink policy, the sleep screen's corners. */
+/** Persistent system-uid process: front light, e-ink policy, the sleep screen's corners, IR. */
 public class PartsApp extends Application {
     private FrontLightController mFrontLight;
     private EinkPolicy mEinkPolicy;
@@ -23,5 +23,6 @@ public class PartsApp extends Application {
         mEinkPolicy.start();
         mSleepScreenInfo = new SleepScreenInfo(this);
         mSleepScreenInfo.start();
+        IrTransmitter.register();
     }
 }

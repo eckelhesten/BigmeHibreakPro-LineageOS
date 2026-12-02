@@ -1,0 +1,9 @@
+# IR blaster. The emitter is a Hongxin HXD019 learning chip behind /dev/ctrl (ctrl_device), not
+# the MediaTek PWM emitter the stock IR HAL drives, so the HAL cannot send anything. HiBreakParts
+# (system_app, which the stock vendor policy already lets read/write ctrl_device) registers the
+# "hibreak_ir" binder service, and ConsumerIrService (frameworks/base 0031) hands it every
+# transmit() call instead of calling the HAL.
+type hibreak_ir_service, service_manager_type;
+allow system_app hibreak_ir_service:service_manager add;
+allow system_server hibreak_ir_service:service_manager find;
+binder_call(system_server, system_app)

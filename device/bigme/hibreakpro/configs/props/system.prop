@@ -116,3 +116,7 @@ bluetooth.profile.sap.server.enabled=true
 # 0x02 = phone, 0x0C = smartphone). Without it, AOSP Bluetooth falls back to Unclassified
 # (0x00,0x1F,0x00) and peers that check CoD (e.g. watches, car kits) reject classic connections.
 bluetooth.device.class_of_device=90,2,12
+
+# IR blaster: ConsumerIrService sends through HiBreakParts' "hibreak_ir" service (HXD019 chip on
+# /dev/ctrl, NEC only) instead of the stock IR HAL. frameworks/base patch 0031, sepolicy ir.te.
+ro.consumerir.transmitter=hibreak_ir

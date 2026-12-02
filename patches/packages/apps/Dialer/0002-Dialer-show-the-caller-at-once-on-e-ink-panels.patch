@@ -1,0 +1,49 @@
+From 1d61372e2bd08a6c5c0440014548d8b906a3e468 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Wed, 2 Dec 2026 12:50:28 +0100
+Subject: [PATCH] Dialer: show the caller at once on e-ink panels
+
+The answer screen fades the contact grid (account line, name, number)
+in from alpha 0 over answer_animate_entry_millis (1000 ms) while sliding
+it up. An e-ink panel draws animation frames in its 1-bit fast mode, so
+the half-transparent caller text goes out jagged and blurry until the
+fade ends and the next frame draws it solid.
+
+With EinkUi.ENABLED the contact grid now shows at full alpha in its
+place right away (hasAnimatedEntry set, so a recreated fragment does
+not animate either). The answer method's own entry animation (the
+puck) is unchanged.
+---
+ .../com/android/incallui/answer/impl/AnswerFragment.java | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/java/com/android/incallui/answer/impl/AnswerFragment.java b/java/com/android/incallui/answer/impl/AnswerFragment.java
+index d3ce392..6947f73 100644
+--- a/java/com/android/incallui/answer/impl/AnswerFragment.java
++++ b/java/com/android/incallui/answer/impl/AnswerFragment.java
+@@ -54,6 +54,7 @@ import androidx.fragment.app.Fragment;
+ 
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.FragmentUtils;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.common.MathUtil;
+@@ -874,6 +875,14 @@ public class AnswerFragment extends Fragment
+           "Not currently added to Activity. Will not start entry animation.");
+       return;
+     }
++    if (EinkUi.ENABLED) {
++      // An e-ink panel draws animation frames in 1-bit fast mode: the half-transparent caller
++      // text of the fade would go out jagged and blurry for its whole second. Show it at once;
++      // the answer method's own entry animation still runs.
++      contactGridManager.getContainerView().setAlpha(1f);
++      hasAnimatedEntry = true;
++      return;
++    }
+     contactGridManager.getContainerView().setAlpha(0f);
+     Animator alpha =
+         ObjectAnimator.ofFloat(contactGridManager.getContainerView(), View.ALPHA, 0, 1);
+-- 
+2.50.1 (Apple Git-155)
+

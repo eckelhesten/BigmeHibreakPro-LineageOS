@@ -32,6 +32,14 @@ cert() { # apk -> SHA-256 of its first signer certificate
   "$J" -jar "$A" verify --print-certs "$1" 2>/dev/null | awk '/^Signer .*certificate SHA-256 digest/{print $NF; exit}'
 }
 
+# apk, certificate SHA-256 -> true if the certificate is in the APK's v3 signing lineage (a signer
+# it rotated away from: Google's GmsCore is signed with a newer key whose lineage starts at
+# GOOGLE_CERT).
+in_lineage() {
+  "$J" -jar "$A" lineage --in "$1" --print-certs 2>/dev/null |
+    awk '/in lineage certificate SHA-256 digest/{print $NF}' | grep -qx "$2"
+}
+
 first_match() { [ $# -gt 0 ] && printf '%s\n' "$1"; }
 
 mount_img() { # image, mount point
@@ -144,7 +152,9 @@ for f in vanilla microg gapps; do
       [ -z "$companion" ] || err "microG Companion in gapps: $companion"
       if [ -n "$gms" ]; then
         c=$(cert "$gms")
-        [ "$c" = "$GOOGLE_CERT" ] && ok "GmsCore signed by Google ($c)" || err "GmsCore cert '$c' (expected Google $GOOGLE_CERT)"
+        if [ "$c" = "$GOOGLE_CERT" ]; then ok "GmsCore signed by Google ($c)"
+        elif in_lineage "$gms" "$GOOGLE_CERT"; then ok "GmsCore signed by Google ($c, rotated from $GOOGLE_CERT)"
+        else err "GmsCore cert '$c' (expected Google $GOOGLE_CERT or a key rotated from it)"; fi
       fi ;;
   esac
 

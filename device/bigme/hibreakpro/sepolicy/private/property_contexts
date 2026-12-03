@@ -17,4 +17,4 @@ persist.vendor.mtk_rcs_single_reg_support u:object_r:mtk_ims_system_prop:s0
 persist.vendor.mtk_usp_optr_slot_         u:object_r:mtk_ims_system_prop:s0
 
 # ConsumerIrService: hand IR patterns to this binder service instead of the IR HAL (ir.te)
-ro.consumerir.transmitter                 u:object_r:system_prop:s0 exact string
+ro.consumerir.transmitter                 u:object_r:hibreak_consumerir_prop:s0 exact string

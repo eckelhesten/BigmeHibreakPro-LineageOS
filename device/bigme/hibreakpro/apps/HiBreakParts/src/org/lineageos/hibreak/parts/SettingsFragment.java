@@ -59,7 +59,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
         Preference refresh = findPreference("eink_refresh_now");
         if (refresh != null) {
             refresh.setOnPreferenceClickListener(p -> {
-                Eink.fullRefresh();
+                Eink.fullRefreshAsync();
                 return true;
             });
         }
@@ -67,9 +67,11 @@ public class SettingsFragment extends PreferenceFragmentCompat {
         for (String key : KEY_PREFS) {
             ListPreference pref = findPreference(key);
             if (pref == null) continue;
-            pref.setSummaryProvider(p -> describeAction(((ListPreference) p).getValue()));
+            // Non-persistent so displaying "app" for a stored "app:<pkg>" never overwrites it.
+            pref.setPersistent(false);
             pref.setOnPreferenceChangeListener((p, value) -> {
-                if ("app".equals(value)) {
+                String v = (String) value;
+                if ("app".equals(v)) {
                     Bundle args = new Bundle();
                     args.putString(AppPickerFragment.ARG_KEY, key);
                     AppPickerFragment picker = new AppPickerFragment();
@@ -78,6 +80,8 @@ public class SettingsFragment extends PreferenceFragmentCompat {
                             getString(R.string.key_pick_app));
                     return false;
                 }
+                mStore.putString(key, v);
+                p.setSummary(describeAction(v));
                 return true;
             });
         }
@@ -143,7 +147,12 @@ public class SettingsFragment extends PreferenceFragmentCompat {
         // Sync preferences that may have been changed by QS tiles, side keys, or Android Settings.
         for (String key : KEY_PREFS) {
             ListPreference pref = findPreference(key);
-            if (pref != null) pref.setValue(mStore.getString(key, pref.getValue()));
+            if (pref == null) continue;
+            String def = "key_f1".equals(key) ? Keys.DEFAULT_KEY_F1 : Keys.DEFAULT_KEY_F2;
+            String stored = mStore.getString(key, def);
+            // Pre-select the "Launch an app..." radio entry when an app:<pkg> action is stored.
+            pref.setValue(stored != null && stored.startsWith("app:") ? "app" : stored);
+            pref.setSummary(describeAction(stored));
         }
         ListPreference profile = findPreference("eink_profile");
         if (profile != null) {

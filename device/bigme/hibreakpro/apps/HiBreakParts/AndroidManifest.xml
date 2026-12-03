@@ -53,6 +53,8 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:noHistory="true"
+            android:directBootAware="true"
+            android:showWhenLocked="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.CREATE_SHORTCUT" />
@@ -72,6 +74,8 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:noHistory="true"
+            android:directBootAware="true"
+            android:showWhenLocked="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.CREATE_SHORTCUT" />
@@ -86,10 +90,12 @@
         <!-- ReadingToast: only the system uid sends it (KeyHandler, ShortcutActivity) -->
         <receiver
             android:name=".ReadingToast$Receiver"
+            android:directBootAware="true"
             android:exported="false" />
 
         <service
             android:name=".WeatherJobService"
+            android:directBootAware="true"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
 
@@ -97,6 +103,7 @@
             android:name=".EinkRefreshTile"
             android:label="@string/tile_refresh"
             android:icon="@drawable/ic_eink"
+            android:directBootAware="true"
             android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -110,6 +117,7 @@
             android:name=".EinkModeTile"
             android:label="@string/tile_mode"
             android:icon="@drawable/ic_eink_mode"
+            android:directBootAware="true"
             android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -121,6 +129,7 @@
             android:name=".FrontLightWarmthTile"
             android:label="@string/tile_warmth"
             android:icon="@drawable/ic_frontlight"
+            android:directBootAware="true"
             android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>

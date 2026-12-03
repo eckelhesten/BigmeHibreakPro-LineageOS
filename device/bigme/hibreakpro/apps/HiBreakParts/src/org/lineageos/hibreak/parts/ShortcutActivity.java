@@ -37,7 +37,7 @@ public abstract class ShortcutActivity extends Activity {
 
         @Override
         void run() {
-            if (isInteractive()) Eink.fullRefresh();
+            if (isInteractive()) Eink.fullRefreshAsync();
         }
     }
 
@@ -75,6 +75,8 @@ public abstract class ShortcutActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0);
+        overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0);
         if (Intent.ACTION_CREATE_SHORTCUT.equals(getIntent().getAction())) {
             setResult(RESULT_OK, shortcutResult());
         } else {
@@ -94,7 +96,9 @@ public abstract class ShortcutActivity extends Activity {
      */
     @SuppressWarnings("deprecation")
     private Intent shortcutResult() {
-        Intent target = new Intent(mAction).setComponent(new ComponentName(this, getClass()));
+        Intent target = new Intent(mAction)
+                .setComponent(new ComponentName(this, getClass()))
+                .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
         String label = getString(mLabel);
         Intent result = null;
         ShortcutManager sm = getSystemService(ShortcutManager.class);

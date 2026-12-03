@@ -16,6 +16,8 @@ import android.util.Log;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Control of the stock XRZ e-ink composer through its vendor properties.
@@ -85,6 +87,7 @@ final class Eink {
     static final String PROP_INVERT = "vendor.xrz.hibreak_eink_invert";
     private static final int WAVEFORM_GC16 = 4;
     private static final int SF_TRANSACTION_REPAINT = 1004;
+    private static ExecutorService sRefreshExecutor;
 
     private Eink() {}
 
@@ -160,9 +163,25 @@ final class Eink {
         requestRepaint();
     }
 
+    /** Off-main-thread full refresh for UI callers (tiles, settings, shortcuts). */
+    static void fullRefreshAsync() {
+        ExecutorService exec;
+        synchronized (Eink.class) {
+            if (sRefreshExecutor == null) {
+                sRefreshExecutor = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "HiBreakEinkRefresh");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            exec = sRefreshExecutor;
+        }
+        exec.execute(Eink::fullRefresh);
+    }
+
     /** SurfaceFlinger's repaint transaction, so the composer commits even on a static screen. */
     static void requestRepaint() {
-        IBinder sf = ServiceManager.getService("SurfaceFlinger");
+        IBinder sf = ServiceManager.checkService("SurfaceFlinger");
         if (sf == null) return;
         Parcel data = Parcel.obtain();
         try {

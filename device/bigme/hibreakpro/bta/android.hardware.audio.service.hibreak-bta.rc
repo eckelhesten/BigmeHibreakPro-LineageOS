@@ -1,16 +1,18 @@
 # System-side Bluetooth audio (bta/Android.bp).
 
 # Audio policy reads the A2DP module from our copy of the vendor's file ("sysbta" in place of
-# the vendor's MediaTek-only "bluetooth" module). Before audioserver starts.
+# the vendor's MediaTek-only "bluetooth" module). Also bind-mount the offload-disabled policy over
+# audio_policy_configuration.xml so ro.bluetooth.a2dp_offload.supported=false always includes it.
 on post-fs
     mount none /system_ext/etc/hibreak_bta_audio_policy_configuration.xml /vendor/etc/bluetooth_audio_policy_configuration.xml bind
+    mount none /vendor/etc/audio_policy_configuration_a2dp_offload_disabled.xml /vendor/etc/audio_policy_configuration.xml bind
 
 # early_hal: registered before audioserver loads its modules (it opens "sysbta" once, at start)
 # and before the Bluetooth stack looks for the provider.
 service hibreak-bt-audio-hal /system_ext/bin/hw/android.hardware.audio.service.hibreak-bta
     class early_hal
     user audioserver
-    group audio net_bt net_bt_admin wakelock system
+    group audio wakelock
     capabilities BLOCK_SUSPEND SYS_NICE
     ioprio rt 4
     task_profiles ProcessCapacityHigh HighPerformance

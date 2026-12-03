@@ -33,11 +33,12 @@ debug.sysui.eink_palette=1
 # Text in pure black or white by its lightness, with no backdrop (unlike high-contrast text, whose
 # backing rectangles show as grey pills). frameworks/base patch 0009.
 debug.hwui.eink_text=1
-# Text rasterised straight to black and white, grid-fitted by FreeType's autohinter, so stems are
-# even (anti-aliased glyphs thresholded later came out 2 or 3 px at random). 0 = anti-aliased,
-# 1 = 1-bit unhinted, 2 = 1-bit hinted, 3 = 2 in fake bold. frameworks/base 0021. Faded text
-# (hints, disabled) is raised to 70 % alpha: a dense grey instead of a few specks.
-debug.hwui.eink_glyphs=2
+# Grid-fitted anti-aliased glyphs (FreeType full autohinter + whole-pixel origins + grayscale
+# AA) keep vertical/horizontal stems integer-aligned and solid while smoothing curves and diagonals,
+# paired with edge-aware deterministic AA in SurfaceFlinger's 16-level pass (frameworks/base 0034,
+# frameworks/native 0034). 0 = unhinted subpixel AA, 1 = 1-bit unhinted, 2 = 1-bit hinted,
+# 3 = 2 in fake bold, 4 = hinted AA. Faded text (hints, disabled) stays at 70 % alpha.
+debug.hwui.eink_glyphs=4
 debug.hwui.eink_text_faded_alpha=70
 # No dim layer behind dialogs and popups; they get a solid outline instead. frameworks/base patch 0005.
 debug.eink.windows=1
@@ -116,6 +117,11 @@ bluetooth.profile.sap.server.enabled=true
 # 0x02 = phone, 0x0C = smartphone). Without it, AOSP Bluetooth falls back to Unclassified
 # (0x00,0x1F,0x00) and peers that check CoD (e.g. watches, car kits) reject classic connections.
 bluetooth.device.class_of_device=90,2,12
+
+# Bluetooth A2DP uses our system-side software HAL (bta/). Disable hardware offload support so
+# Developer Options cannot switch AudioPolicyManager back to MediaTek's offload module; paired
+# with the post-fs bind-mount in bta/android.hardware.audio.service.hibreak-bta.rc.
+ro.bluetooth.a2dp_offload.supported=false
 
 # IR blaster: ConsumerIrService sends through HiBreakParts' "hibreak_ir" service (HXD019 chip on
 # /dev/ctrl, NEC only) instead of the stock IR HAL. frameworks/base patch 0031, sepolicy ir.te.

@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:34:36 +0100
+Subject: [PATCH 38/39] renderengine: e-ink: the pass's blue noise is a texture
+ made once per GPU context
+
+Drawn from a raster image, the 64x64 noise was uploaded again on every frame the pass drew
+(perfetto, scrolling Settings: 231 uploads in 231 frames, 0.25 ms on average, up to 2.5 ms).
+drawEinkRender now keeps it as a texture of the canvas's Ganesh context, made on first use and
+again for another context, and released with the contexts. Without a Ganesh context (Graphite) or
+if the upload fails, it draws the raster image as before.
+---
+ libs/renderengine/skia/SkiaRenderEngine.cpp | 33 ++++++++++++++++-----
+ libs/renderengine/skia/SkiaRenderEngine.h   |  5 +++-
+ 2 files changed, 29 insertions(+), 9 deletions(-)
+
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index 16ffb9d..e171865 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -56,7 +56,10 @@
+ #include <gui/FenceMonitor.h>
+ #include <include/gpu/ganesh/GrBackendSemaphore.h>
+ #include <include/gpu/ganesh/GrContextOptions.h>
++#include <include/gpu/ganesh/GrDirectContext.h>
++#include <include/gpu/ganesh/GrRecordingContext.h>
+ #include <include/gpu/ganesh/GrTypes.h>
++#include <include/gpu/ganesh/SkImageGanesh.h>
+ #include <include/gpu/ganesh/SkSurfaceGanesh.h>
+ #include <pthread.h>
+ #include <src/core/SkTraceEventCommon.h>
+@@ -375,6 +378,8 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
+     mTextureCleanupMgr.setDeferredStatus(false);
+     mTextureCleanupMgr.cleanup();
+     mEinkPageTracker.reset(); // its surfaces belong to the contexts
++    mEinkNoise.reset();       // and so does the noise texture
++    mEinkNoiseContext = nullptr;
+ 
+     // ~SkiaGpuContext must be called before GPU API contexts are torn down.
+     mContext.reset();
+@@ -803,24 +808,36 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+         if (!effect) ALOGE("e-ink hd shader: %s", error.c_str());
+         return effect;
+     }();
+-    static const sk_sp<SkShader> sNoiseShader = []() -> sk_sp<SkShader> {
++    static const sk_sp<SkImage> sNoise = [] {
+         const SkImageInfo info = SkImageInfo::Make(kEinkBlueNoiseSize, kEinkBlueNoiseSize,
+                                                    kGray_8_SkColorType, kOpaque_SkAlphaType);
+-        sk_sp<SkImage> img = SkImages::RasterFromPixmapCopy(
++        return SkImages::RasterFromPixmapCopy(
+                 SkPixmap(info, kEinkBlueNoise, static_cast<size_t>(kEinkBlueNoiseSize)));
+-        if (!img) return nullptr;
+-        // a data texture: no colour conversion, no filtering
+-        return img->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
+-                                  SkSamplingOptions(SkFilterMode::kNearest));
+     }();
++    // The noise as a texture of the canvas's GPU context, made once per context: drawn as a
++    // raster image, it was uploaded again on every frame (64x64, 0.25 ms on average, up to
++    // 2.5 ms; perfetto, 2026-12-03). The raster image when there is no Ganesh context (Graphite)
++    // or the upload failed.
++    GrRecordingContext* const gpu = canvas->recordingContext();
++    if (!mEinkNoise || mEinkNoiseContext != gpu) {
++        mEinkNoise = nullptr;
++        if (GrDirectContext* direct = GrAsDirectContext(gpu); direct && sNoise) {
++            mEinkNoise = SkImages::TextureFromImage(direct, sNoise, skgpu::Mipmapped::kNo,
++                                                    skgpu::Budgeted::kNo);
++        }
++        if (!mEinkNoise) mEinkNoise = sNoise;
++        mEinkNoiseContext = gpu;
++    }
+     const sk_sp<SkRuntimeEffect>& effect = e.mode >= 2 ? sEffectHd
+             : e.mode == 1                              ? sEffectFast
+                                                        : sEffectFull;
+-    if (!effect || !sNoiseShader || !frame) return false;
++    if (!effect || !mEinkNoise || !frame) return false;
+     SkRuntimeShaderBuilder builder(effect);
+     builder.child("img") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                              SkSamplingOptions(SkFilterMode::kNearest));
+-    builder.child("noise") = sNoiseShader;
++    // a data texture: no colour conversion, no filtering
++    builder.child("noise") = mEinkNoise->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
++                                                       SkSamplingOptions(SkFilterMode::kNearest));
+     const float sgn = e.invert ? -1.f : 1.f;
+     builder.uniform("lumaW") = SkV3{sgn * 0.299f, sgn * 0.587f, sgn * 0.114f};
+     builder.uniform("lumaB") = e.invert ? 1.f : 0.f;
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 14f9fee..408d4fd 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -160,7 +160,7 @@ private:
+     // Draws the e-ink pass over the whole canvas from `frame`, the composed picture; false when
+     // nothing was drawn (the effect failed to compile).
+     bool drawEinkRender(const DisplaySettings& display, const sk_sp<SkImage>& frame,
+-                        SkCanvas* canvas);
++                        SkCanvas* canvas) REQUIRES(mRenderingMutex);
+     void drawLayersInternal(const std::shared_ptr<std::promise<FenceResult>>&& resultPromise,
+                             const DisplaySettings& display,
+                             const std::vector<LayerSettings>& layers,
+@@ -224,6 +224,9 @@ private:
+     mutable std::mutex mRenderingMutex;
+     // E-ink page tracking (EinkSettings::track).
+     EinkPageTracker mEinkPageTracker GUARDED_BY(mRenderingMutex);
++    // The e-ink pass's blue noise as a texture of the GPU context it was made in (drawEinkRender).
++    sk_sp<SkImage> mEinkNoise GUARDED_BY(mRenderingMutex);
++    const void* mEinkNoiseContext GUARDED_BY(mRenderingMutex) = nullptr; // identity only
+ 
+     // Same as mContext, but for protected content (eg. DRM)
+     unique_ptr<SkiaGpuContext> mProtectedContext;

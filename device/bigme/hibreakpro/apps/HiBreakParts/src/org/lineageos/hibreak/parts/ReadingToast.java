@@ -3,6 +3,7 @@
  */
 package org.lineageos.hibreak.parts;
 
+import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -17,11 +18,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.UserHandle;
+import android.text.TextUtils;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -78,22 +81,36 @@ public final class ReadingToast {
         }
     }
 
+    private static Context currentUserContext(Context context) {
+        int userId = ActivityManager.getCurrentUser();
+        if (userId == context.getUserId()) return context;
+        try {
+            return context.createContextAsUser(UserHandle.of(userId), 0);
+        } catch (RuntimeException e) {
+            return context;
+        }
+    }
+
     /** Main thread. A second toggle while it shows changes the text and starts the time again. */
     private static void show(Context context, boolean reading) {
         PowerManager pm = context.getSystemService(PowerManager.class);
         if (pm != null && !pm.isInteractive()) return;
-        CharSequence text = context.getText(reading ? R.string.toast_reading_on
+        Context uiContext = currentUserContext(context);
+        CharSequence text = uiContext.getText(reading ? R.string.toast_reading_on
                 : R.string.toast_reading_off);
         sHandler.removeCallbacks(sHide);
         if (sView != null) {
-            if (!text.equals(sText.getText())) sText.setText(text);
+            if (!text.equals(sText.getText())) {
+                sText.setText(text);
+                sView.announceForAccessibility(text);
+            }
             sHandler.postDelayed(sHide, DURATION_MS);
             return;
         }
         try {
             Display display = context.getSystemService(DisplayManager.class)
                     .getDisplay(Display.DEFAULT_DISPLAY);
-            Context wc = context.createWindowContext(display,
+            Context wc = uiContext.createWindowContext(display,
                     WindowManager.LayoutParams.TYPE_SECURE_SYSTEM_OVERLAY, null);
             sWindowManager = wc.getSystemService(WindowManager.class);
             sView = buildView(wc, text);
@@ -102,8 +119,10 @@ public final class ReadingToast {
             Log.w(TAG, "show failed", e);
             sView = null;
             sText = null;
+            sWindowManager = null;
             return;
         }
+        sHandler.postDelayed(sHide, DURATION_MS);
         // Never on the sleep screen, which is drawn under every overlay.
         sScreenOff = new BroadcastReceiver() {
             @Override
@@ -112,10 +131,19 @@ public final class ReadingToast {
             }
         };
         sAppContext = context;
-        context.registerReceiver(sScreenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF),
-                Context.RECEIVER_NOT_EXPORTED);
+        try {
+            context.registerReceiver(sScreenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF),
+                    Context.RECEIVER_NOT_EXPORTED);
+        } catch (RuntimeException e) {
+            sScreenOff = null;
+            hide();
+            return;
+        }
+        if (pm != null && !pm.isInteractive()) {
+            hide();
+            return;
+        }
         sView.announceForAccessibility(text);
-        sHandler.postDelayed(sHide, DURATION_MS);
     }
 
     private static void hide() {
@@ -170,6 +198,7 @@ public final class ReadingToast {
         sText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         sText.setTypeface(Typeface.create(Typeface.DEFAULT, 500, false));
         sText.setSingleLine(true);
+        sText.setEllipsize(TextUtils.TruncateAt.END);
         box.addView(sText);
         return box;
     }
@@ -182,9 +211,10 @@ public final class ReadingToast {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                 PixelFormat.TRANSLUCENT);
-        // Where a toast sits: centred, above the navigation bar (fitInsetsTypes = system bars).
+        // Where a toast sits: centred, above the navigation bar and keyboard.
         lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
         lp.y = dp(wc, 48);
+        lp.setFitInsetsTypes(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
         lp.windowAnimations = 0;
         lp.setTitle(TAG);
         return lp;

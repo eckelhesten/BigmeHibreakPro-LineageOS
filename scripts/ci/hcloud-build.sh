@@ -79,6 +79,9 @@ cleanup() {
   if [[ "${KEEP_SERVER:-0}" == 1 ]]; then
     if [[ -n "$NAME" ]]; then
       log "KEEP_SERVER=1: server $NAME is still running and billing. Delete it: hcloud server delete $NAME"
+      if [[ -n "${RELEASE_KEYS_DIR:-}" ]]; then
+        log "WARNING: private signing keys may still be in /srv/lineage/vendor/lineage-priv/keys on $NAME — wipe them before snapshotting!"
+      fi
     fi
     save_key_dir || true
   elif [[ -n "$NAME" ]]; then
@@ -103,6 +106,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+command -v hcloud >/dev/null 2>&1 || { echo "hcloud not found" >&2; exit 2; }
+command -v zstd >/dev/null 2>&1 || { echo "zstd not found (install zstd before creating a billable server)" >&2; exit 2; }
 [[ -f device/bigme/hibreakpro/BoardConfig.mk ]] || { echo "device tree missing" >&2; exit 2; }
 [[ -f vendor/bigme/hibreakpro/prebuilt/vendor.img ]] || { echo "vendor tree missing (private repo / LFS)" >&2; exit 2; }
 if [[ -n "${RELEASE_KEYS_DIR:-}" ]]; then
@@ -120,7 +125,6 @@ else
   hcloud ssh-key create --name "$KEY" --public-key-from-file "$IDENT.pub" "${key_labels[@]}" >/dev/null
 fi
 SSH_OPTS_ARR=(-i "$IDENT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$TMP/known_hosts" -o ServerAliveInterval=30 -o ConnectTimeout=15)
-export SSH_OPTS="-i $IDENT -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$TMP/known_hosts -o ServerAliveInterval=30 -o ConnectTimeout=15"
 
 log "creating $NAME ($SERVER_TYPE in $LOCATION)"
 LABEL="hibreak=ci"
@@ -140,8 +144,11 @@ s 'cloud-init status --wait >/dev/null; test -f /var/lib/cloud/instance/hibreak-
 [[ "${KEEP_SERVER:-0}" == 1 ]] && { save_key_dir || true; }
 
 log "uploading device/vendor trees and scripts"
-dirs=(device/bigme vendor/bigme scripts manifests); [[ -d patches ]] && dirs+=(patches)
-COPYFILE_DISABLE=1 tar --no-xattrs -cf - "${dirs[@]}" | zstd -3 -T0 -q | \
+dirs=(device/bigme vendor/bigme scripts/build scripts/ci scripts/release scripts/tools manifests)
+[[ -d patches ]] && dirs+=(patches)
+COPYFILE_DISABLE=1 tar --no-xattrs \
+  --exclude='.git' --exclude='release-keys.tar.gz.gpg' --exclude='__pycache__' --exclude='.DS_Store' \
+  -cf - "${dirs[@]}" | zstd -3 -T0 -q | \
   s 'set -euo pipefail; mkdir -p /srv/hibreak-src && zstd -dq | tar -C /srv/hibreak-src -xf - && cp /srv/hibreak-src/scripts/build/buildserver-*.sh /srv/ && chmod +x /srv/*.sh'
 
 if [[ -n "${CCACHE_STORE:-}" ]]; then
@@ -191,7 +198,13 @@ while :; do
     log "installing release keys from $RELEASE_KEYS_DIR"
     KEYS_DIR="$RELEASE_KEYS_DIR" CI_HOST="$IP" CI_IDENTITY="$IDENT" CI_KNOWN_HOSTS="$TMP/known_hosts" \
       scripts/ci/install-keys.sh || { echo "installing the release keys failed" >&2; exit 1; }
-    s "rm -f /srv/keys.pending"; KEYS_PENDING=""
+    rm_ok=0
+    for _ in 1 2 3; do
+      if s "rm -f /srv/keys.pending"; then rm_ok=1; break; fi
+      sleep 2
+    done
+    (( rm_ok )) || { echo "failed to clear /srv/keys.pending on $IP" >&2; exit 1; }
+    KEYS_PENDING=""
   fi
 done
 
@@ -226,6 +239,7 @@ fi
 
 if [[ "$BUILD_TARGET" == bacon && "${SYNC_ONLY:-0}" != 1 ]]; then
   log "fetching artifacts"
-  OUT_DIR="$OUT_DIR" FETCH_MODE="${FETCH_MODE:-all}" scripts/build/fetch-artifacts.sh "$IP"
+  OUT_DIR="$OUT_DIR" FETCH_MODE="${FETCH_MODE:-all}" CI_IDENTITY="$IDENT" CI_KNOWN_HOSTS="$TMP/known_hosts" \
+    scripts/build/fetch-artifacts.sh "$IP"
 fi
 log "build finished"

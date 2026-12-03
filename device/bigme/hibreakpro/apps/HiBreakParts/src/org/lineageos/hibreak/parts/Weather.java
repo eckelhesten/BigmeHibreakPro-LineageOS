@@ -105,11 +105,13 @@ final class Weather {
     }
 
     /** Places matching a name, best first (Open-Meteo geocoding). */
-    static List<City> search(String query) throws IOException, JSONException {
+    static List<City> search(String query, AtomicBoolean cancelled,
+            AtomicReference<HttpURLConnection> connRef) throws IOException, JSONException {
         String lang = Locale.getDefault().getLanguage();
         JSONObject json = new JSONObject(get("https://geocoding-api.open-meteo.com/v1/search?name="
                 + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&count=8&format=json"
-                + "&language=" + URLEncoder.encode(lang, StandardCharsets.UTF_8), null, null));
+                + "&language=" + URLEncoder.encode(lang, StandardCharsets.UTF_8),
+                cancelled, connRef));
         List<City> cities = new ArrayList<>();
         JSONArray results = json.optJSONArray("results");
         if (results == null) return cities;

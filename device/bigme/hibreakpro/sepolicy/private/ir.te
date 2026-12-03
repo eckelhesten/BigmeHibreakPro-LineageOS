@@ -6,4 +6,6 @@
 type hibreak_ir_service, service_manager_type;
 allow system_app hibreak_ir_service:service_manager add;
 allow system_server hibreak_ir_service:service_manager find;
-binder_call(system_server, system_app)
+
+system_internal_prop(hibreak_consumerir_prop)
+get_prop({ system_server system_app }, hibreak_consumerir_prop)

@@ -42,8 +42,9 @@ if [ "$MODE" = save ] && [ -d "$SD" ] && command -v rsync >/dev/null 2>&1 \
   # moved all 10-50 GB again for every save.
   rm -rf "$SD.new"
   cp -al "$SD" "$SD.new"
+  printf -v ssh_cmd '%q ' ssh "${O[@]}"
   rc=0
-  rsync -rlt --delete --exclude=/ccache.conf -e "ssh ${O[*]}" root@"$IP":/srv/ccache/ "$SD.new/" || rc=$?
+  rsync -rlt --delete --exclude=/ccache.conf -e "$ssh_cmd" root@"$IP":/srv/ccache/ "$SD.new/" || rc=$?
   # 24: files vanished while a build was running (ccache's own cleanup): not an error.
   if [ "$rc" != 0 ] && [ "$rc" != 24 ]; then
     echo "ccache save FAILED (rsync $rc), keeping the previous cache"; rm -rf "$SD.new"; exit 1

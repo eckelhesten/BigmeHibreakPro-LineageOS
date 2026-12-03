@@ -74,9 +74,9 @@ final class NecIr {
             } else {
                 return null;
             }
-            // Trailing gap before the next frame (or the end of the pattern).
+            // Trailing gap before the next frame, or a final padding space at the end.
             if (i < p.length) {
-                if (p[i] < 5000) return null;
+                if (i + 1 < p.length ? p[i] < 5000 : p[i] <= 0) return null;
                 i++;
             }
         }

@@ -13,7 +13,12 @@ Before you start:
   3. The phone must be the black-and-white EEA HiBreak Pro (B651) on any stock firmware version
      (either slot A or slot B works). The package brings its own vendor image, the stock one
      from Bigme_HiBreak_EEA_V1.0_20260312.
-  4. Install the Android platform tools (adb, fastboot).
+  4. Install the official Google Android Platform Tools (adb, fastboot, mke2fs):
+       https://developer.android.com/tools/releases/platform-tools
+     (Linux distro packages sometimes omit mke2fs, which breaks `fastboot -w` / `format:ext4`.)
+
+IMPORTANT: Do NOT run `fastboot flashing lock` after installing LineageOS!
+Relocking the bootloader on an unofficial ROM causes a bootloop that requires `mtkclient` to recover.
 
 Install, on macOS or Linux:
   bash flash.sh
@@ -26,8 +31,14 @@ Install, on Windows (PowerShell):
   If a step fails, DO NOT REBOOT - fix the cable/port and re-run the script to resume safely from
   fastboot.
 
-Install by hand (if you prefer not to use the scripts; replace <slot> with a or b from
-`adb shell getprop ro.boot.slot_suffix`, and NEVER run `fastboot --set-active`):
+Install by hand (if you prefer not to use the scripts):
+  First verify the images and phone over adb:
+    - Check SHA256SUMS (`sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`).
+    - `adb shell getprop ro.serialno` must start with `B651` (black-and-white HiBreak Pro).
+    - `adb shell getprop ro.vendor.build.fingerprint` must contain `HiBreak_EEA`.
+    - `adb shell getprop ro.boot.slot_suffix` prints `_a` or `_b` — strip the leading `_`
+      (e.g. `_a` -> `a`, `_b` -> `b`) and use that as `<slot>` below (`boot_a`, NOT `boot__a`).
+    - NEVER run `fastboot --set-active` and NEVER run `fastboot flashing lock`.
   adb reboot bootloader
   fastboot flash boot_<slot> boot.img
   fastboot reboot fastboot

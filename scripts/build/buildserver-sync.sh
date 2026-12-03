@@ -36,9 +36,9 @@ for attempt in 1 2 3 4 5 6; do
   if [ -n "$failed" ] && [ "$attempt" -ge 2 ]; then
     echo "FIXING $(echo "$failed" | wc -w): $failed" >> "$LOG"
     clear_locks
-    /srv/buildserver-fix-failed.sh $failed >> "$LOG" 2>&1
-    # Everything fetched now? A local-only sync checks out the whole tree without the network.
-    repo sync -l -c -j8 >> "$LOG" 2>&1 && { echo SYNC_EXIT=0 >> "$LOG"; break; }
+    /srv/buildserver-fix-failed.sh $failed >> "$LOG" 2>&1 \
+      && repo sync -l -c -j8 >> "$LOG" 2>&1 \
+      && { echo SYNC_EXIT=0 >> "$LOG"; break; }
   fi
   [ "$attempt" -lt 6 ] && sleep 180
 done

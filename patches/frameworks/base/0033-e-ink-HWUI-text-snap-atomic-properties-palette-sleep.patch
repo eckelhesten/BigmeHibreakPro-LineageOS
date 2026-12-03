@@ -1,0 +1,645 @@
+From 178c08cb6564e4bd26aba78e24d3538216a1ec7b Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 11:13:56 +0100
+Subject: [PATCH 33/33] e-ink: HWUI text snap, atomic properties, palette,
+ sleep screen, and UI polish
+
+---
+ .../internal/policy/EinkWindowOutline.java    |  6 +++
+ libs/hwui/Properties.cpp                      | 34 ++++++++----
+ libs/hwui/Properties.h                        | 41 ++++++++++++---
+ libs/hwui/hwui/Canvas.cpp                     |  5 ++
+ libs/hwui/hwui/DrawTextFunctor.h              | 51 ++++++++++++------
+ .../pipeline/skia/ReorderBarrierDrawables.cpp |  2 +-
+ .../brightness/ui/compose/BrightnessSlider.kt | 26 +++++-----
+ .../systemui/shade/EinkSleepScreen.java       | 45 +++++++++-------
+ .../systemui/shade/EinkWeatherIcon.java       |  8 ++-
+ .../battery/ui/composable/UnifiedBattery.kt   | 52 ++++++++++++++-----
+ .../theme/ThemeOverlayController.java         |  3 +-
+ .../server/power/PowerManagerService.java     | 20 ++++++-
+ 12 files changed, 213 insertions(+), 80 deletions(-)
+
+diff --git a/core/java/com/android/internal/policy/EinkWindowOutline.java b/core/java/com/android/internal/policy/EinkWindowOutline.java
+index b48f302a..7a63a047 100644
+--- a/core/java/com/android/internal/policy/EinkWindowOutline.java
++++ b/core/java/com/android/internal/policy/EinkWindowOutline.java
+@@ -81,7 +81,13 @@ public final class EinkWindowOutline {
+             canvas.drawRoundRect(rect.left + half, rect.top + half, rect.right - half,
+                     rect.bottom - half, radius, radius, paint);
+         } else if (outline.mMode == Outline.MODE_PATH && outline.mPath != null) {
++            // Clip to the path interior and draw at 2x stroke width so the inner half has the
++            // full WIDTH_DP thickness and the outer half is never clipped unevenly at view bounds.
++            canvas.save();
++            canvas.clipPath(outline.mPath);
++            paint.setStrokeWidth(width * 2f);
+             canvas.drawPath(outline.mPath, paint);
++            canvas.restore();
+         }
+     }
+ }
+diff --git a/libs/hwui/Properties.cpp b/libs/hwui/Properties.cpp
+index e6652cc5..7aed0747 100644
+--- a/libs/hwui/Properties.cpp
++++ b/libs/hwui/Properties.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <algorithm>
+ #include <cstdlib>
++#include <mutex>
+ #include <optional>
+ 
+ #include "Debug.h"
+@@ -80,10 +81,11 @@ ProfileType Properties::sProfileType = ProfileType::None;
+ bool Properties::sDisableProfileBars = false;
+ RenderPipelineType Properties::sRenderPipelineType = RenderPipelineType::NotInitialized;
+ bool Properties::enableHighContrastText = false;
+-bool Properties::einkText = false;
+-int Properties::einkGlyphs = 0;
+-float Properties::einkTextFadedAlpha = 0.f;
+-bool Properties::einkNoShadow = false;
++std::atomic<bool> Properties::sEinkLoaded{false};
++std::atomic<bool> Properties::sEinkText{false};
++std::atomic<int> Properties::sEinkGlyphs{0};
++std::atomic<float> Properties::sEinkTextFadedAlpha{0.f};
++std::atomic<bool> Properties::sEinkNoShadow{false};
+ 
+ bool Properties::waitForGpuCompletion = false;
+ 
+@@ -149,11 +151,7 @@ bool Properties::load() {
+     }
+ 
+     debugLayersUpdates = base::GetBoolProperty(PROPERTY_DEBUG_LAYERS_UPDATES, false);
+-    einkText = base::GetBoolProperty("debug.hwui.eink_text", false);
+-    einkGlyphs = base::GetIntProperty("debug.hwui.eink_glyphs", 0);
+-    einkTextFadedAlpha =
+-            std::clamp(base::GetIntProperty("debug.hwui.eink_text_faded_alpha", 0), 0, 100) / 100.f;
+-    einkNoShadow = base::GetBoolProperty("debug.hwui.eink_no_shadow", false);
++    reloadEink();
+     INIT_LOGD("  Layers updates debug enabled: %d", debugLayersUpdates);
+ 
+     showDirtyRegions = base::GetBoolProperty(PROPERTY_DEBUG_SHOW_DIRTY_REGIONS, false);
+@@ -289,6 +287,24 @@ bool Properties::initializeGlAlways() {
+     return base::GetBoolProperty(PROPERTY_INITIALIZE_GL_ALWAYS, hwui_flags::initialize_gl_always());
+ }
+ 
++void Properties::reloadEink() {
++    sEinkText.store(base::GetBoolProperty("debug.hwui.eink_text", false),
++                    std::memory_order_relaxed);
++    sEinkGlyphs.store(base::GetIntProperty("debug.hwui.eink_glyphs", 0),
++                      std::memory_order_relaxed);
++    sEinkTextFadedAlpha.store(
++            std::clamp(base::GetIntProperty("debug.hwui.eink_text_faded_alpha", 0), 0, 100) / 100.f,
++            std::memory_order_relaxed);
++    sEinkNoShadow.store(base::GetBoolProperty("debug.hwui.eink_no_shadow", false),
++                        std::memory_order_relaxed);
++    sEinkLoaded.store(true, std::memory_order_release);
++}
++
++void Properties::loadEinkOnce() {
++    static std::once_flag sOnce;
++    std::call_once(sOnce, []() { reloadEink(); });
++}
++
+ bool Properties::resampleGainmapRegions() {
+     static bool sResampleGainmapRegions = base::GetBoolProperty(
+             "debug.hwui.resample_gainmap_regions", hwui_flags::resample_gainmap_regions());
+diff --git a/libs/hwui/Properties.h b/libs/hwui/Properties.h
+index 2a55efe9..dcbbcad6 100644
+--- a/libs/hwui/Properties.h
++++ b/libs/hwui/Properties.h
+@@ -19,6 +19,8 @@
+ 
+ #include <cutils/compiler.h>
+ 
++#include <atomic>
++
+ /**
+  * This file contains the list of system properties used to configure libhwui.
+  */
+@@ -310,19 +312,32 @@ public:
+ 
+     static bool enableHighContrastText;
+     // E-ink panels: text is drawn in pure black or white (by its lightness), with no outline or
+-    // backdrop. Set once per process from debug.hwui.eink_text.
+-    static bool einkText;
++    // backdrop. Lazily initialized once on first read (so software Canvas draws before
++    // RenderThread starts see the real values) and refreshed atomically in Properties::load().
++    static bool isEinkText() {
++        ensureEinkLoaded();
++        return sEinkText.load(std::memory_order_relaxed);
++    }
+     // E-ink glyph rendering (debug.hwui.eink_glyphs), with einkText: 0 = anti-aliased as usual,
+     // 1 = 1-bit glyphs, 2 = 1-bit glyphs grid-fitted by FreeType's autohinter (every stem a
+     // whole number of pixels: even strokes on a black-and-white panel), 3 = as 2 in fake bold.
+-    static int einkGlyphs;
++    static int getEinkGlyphs() {
++        ensureEinkLoaded();
++        return sEinkGlyphs.load(std::memory_order_relaxed);
++    }
+     // Alpha for clearly faded text (alpha < 0.5: hints, disabled widgets), so it shows as a
+     // dense even grey on the panel instead of a few specks (debug.hwui.eink_text_faded_alpha,
+     // percent; 0 = keep the app's alpha).
+-    static float einkTextFadedAlpha;
++    static float getEinkTextFadedAlpha() {
++        ensureEinkLoaded();
++        return sEinkTextFadedAlpha.load(std::memory_order_relaxed);
++    }
+     // E-ink panels: no elevation shadows. A soft grey shadow is a band of dither noise around
+-    // every card, button and dialog. Set once per process from debug.hwui.eink_no_shadow.
+-    static bool einkNoShadow;
++    // every card, button and dialog. Set from debug.hwui.eink_no_shadow.
++    static bool isEinkNoShadow() {
++        ensureEinkLoaded();
++        return sEinkNoShadow.load(std::memory_order_relaxed);
++    }
+ 
+     // Should be used only by test apps
+     static bool waitForGpuCompletion;
+@@ -411,6 +426,20 @@ public:
+     static bool resampleGainmapRegions();
+ 
+ private:
++    static void ensureEinkLoaded() {
++        if (CC_UNLIKELY(!sEinkLoaded.load(std::memory_order_acquire))) {
++            loadEinkOnce();
++        }
++    }
++    static void loadEinkOnce();
++    static void reloadEink();
++
++    static std::atomic<bool> sEinkLoaded;
++    static std::atomic<bool> sEinkText;
++    static std::atomic<int> sEinkGlyphs;
++    static std::atomic<float> sEinkTextFadedAlpha;
++    static std::atomic<bool> sEinkNoShadow;
++
+     static StretchEffectBehavior stretchEffectBehavior;
+     static ProfileType sProfileType;
+     static bool sDisableProfileBars;
+diff --git a/libs/hwui/hwui/Canvas.cpp b/libs/hwui/hwui/Canvas.cpp
+index 5af4af27..327c0ca2 100644
+--- a/libs/hwui/hwui/Canvas.cpp
++++ b/libs/hwui/hwui/Canvas.cpp
+@@ -118,6 +118,11 @@ void Canvas::drawText(const uint16_t* text, int textSize, int start, int count,
+     const bool isUnderline = copied.isUnderline();
+     const bool isStrikeThru = copied.isStrikeThru();
+     if (isUnderline || isStrikeThru) {
++        if (uirenderer::Properties::isEinkText() && !isHighContrastText()) {
++            if (const std::optional<SkColor4f> snapped = snapTextColorForEink(copied)) {
++                copied.setColor(*snapped);
++            }
++        }
+         const SkScalar left = x;
+         const SkScalar right = x + layout.getAdvance();
+         if (isUnderline) {
+diff --git a/libs/hwui/hwui/DrawTextFunctor.h b/libs/hwui/hwui/DrawTextFunctor.h
+index f2062a47..1aec93a7 100644
+--- a/libs/hwui/hwui/DrawTextFunctor.h
++++ b/libs/hwui/hwui/DrawTextFunctor.h
+@@ -18,6 +18,7 @@
+ #include <SkRRect.h>
+ #include <SkTextBlob.h>
+ 
++#include <cmath>
+ #include <optional>
+ 
+ #include "../utils/Color.h"
+@@ -111,6 +112,10 @@ static void adjustHighContrastInnerTextColor(uirenderer::Lab* lab) {
+     }
+ }
+ 
++static inline float srgbChannelToLinear(float c) {
++    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
++}
++
+ // E-ink text: plain colours snap to black or white by their lightness (the panel shows greys
+ // and colours only as dither patterns, which break up thin glyph strokes). Translucent text
+ // keeps its alpha when it is clearly faded (hints, disabled), otherwise it becomes opaque.
+@@ -120,20 +125,34 @@ static std::optional<SkColor4f> snapTextColorForEink(const Paint& paint) {
+     if (paint.getShader() != nullptr || paint.getColorFilter() != nullptr) return std::nullopt;
+     SkColor4f c = paint.getColor4f();
+     if (c.fA == 0.f) return std::nullopt;
+-    // Opaque black or white (most text on e-ink) is what the snap gives already: no Lab.
+-    if (c.fA == 1.f && ((c.fR == 0.f && c.fG == 0.f && c.fB == 0.f) ||
+-                        (c.fR == 1.f && c.fG == 1.f && c.fB == 1.f))) {
++    // Fast-path pure black (including alpha-black Material text) and white / EinkPalette.PAPER
++    // (0xFFFEFEFE = 254/255) before checking alpha, avoiding powf/Lab on the common case.
++    constexpr float kPaper = 254.f / 255.f;
++    const bool isBlack = (c.fR == 0.f && c.fG == 0.f && c.fB == 0.f);
++    const bool isWhite = !isBlack && (c.fR >= kPaper && c.fG >= kPaper && c.fB >= kPaper);
++    if (c.fA == 1.f && (isBlack || isWhite)) {
+         return std::nullopt;
+     }
+-    uirenderer::Lab lab = uirenderer::sRGBToLab(c);
+-    // Mid greys stay as they are: whether they should be black or white depends on what is
+-    // behind them (grey hint text on white, grey captions on black), which SurfaceFlinger's
+-    // e-ink enhancement decides from the composed picture.
+-    if (lab.L > 55 && lab.L < 85) return std::nullopt;
+-    SkColor4f snapped = lab.L <= 55 ? SkColors::kBlack : SkColors::kWhite;
++    SkColor4f snapped;
++    if (isBlack) {
++        snapped = SkColors::kBlack;
++    } else if (isWhite) {
++        snapped = SkColors::kWhite;
++    } else {
++        // CIE L* is monotonic in D50 linear luminance Y: L <= 55 <=> Y <= ((55+16)/116)^3,
++        // L >= 85 <=> Y >= ((85+16)/116)^3. Avoids cbrtf and a*/b* from sRGBToLab().
++        const float y = 0.22248840f * srgbChannelToLinear(c.fR) +
++                        0.71687317f * srgbChannelToLinear(c.fG) +
++                        0.06060791f * srgbChannelToLinear(c.fB);
++        // Mid greys stay as they are: whether they should be black or white depends on what is
++        // behind them (grey hint text on white, grey captions on black), which SurfaceFlinger's
++        // e-ink enhancement decides from the composed picture.
++        if (y > 0.229298f && y < 0.660070f) return std::nullopt;
++        snapped = y <= 0.229298f ? SkColors::kBlack : SkColors::kWhite;
++    }
+     // Faded text (hints, disabled): optionally raised to a fixed alpha. Nearly invisible text
+     // (fades in progress) is left alone.
+-    const float faded = uirenderer::Properties::einkTextFadedAlpha;
++    const float faded = uirenderer::Properties::getEinkTextFadedAlpha();
+     snapped.fA = c.fA >= 0.5f ? 1.f
+             : (faded > 0.f && c.fA >= 0.15f) ? std::max(c.fA, faded)
+             : c.fA;
+@@ -141,12 +160,11 @@ static std::optional<SkColor4f> snapTextColorForEink(const Paint& paint) {
+     return snapped;
+ }
+ 
+-// E-ink glyphs (Properties::einkGlyphs): rasterised straight to black and white instead of
++// E-ink glyphs (Properties::getEinkGlyphs()): rasterised straight to black and white instead of
+ // anti-aliased and thresholded later (which leaves stems 2 or 3 px wide at random, blotchy).
+ // With the autohinter every stem and bar lands on whole pixels, so equal strokes stay equal.
+ // Glyph origins on whole pixels too (no subpixel positioning): hinted shapes need it.
+-static void applyEinkGlyphs(Paint* p) {
+-    const int mode = uirenderer::Properties::einkGlyphs;
++static void applyEinkGlyphs(Paint* p, int mode) {
+     SkFont& font = p->getSkFont();
+     font.setEdging(SkFont::Edging::kAlias);
+     font.setSubpixel(false);
+@@ -210,15 +228,16 @@ public:
+             innerPaint.setStyle(SkPaint::kFill_Style);
+             canvas->drawGlyphs(glyphFunc, glyphCount, innerPaint, x, y, totalAdvance);
+             gDrawTextBlobMode = DrawTextBlobMode::Normal;
+-        } else if (uirenderer::Properties::einkText) {
++        } else if (uirenderer::Properties::isEinkText()) {
+             // (No CC_UNLIKELY: on an e-ink device this is every text run.)
+             const std::optional<SkColor4f> snapped = snapTextColorForEink(paint);
+-            if (!snapped && uirenderer::Properties::einkGlyphs <= 0) {
++            const int glyphMode = uirenderer::Properties::getEinkGlyphs();
++            if (!snapped && glyphMode <= 0) {
+                 canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
+             } else {
+                 Paint einkPaint(paint);
+                 if (snapped) einkPaint.setColor(*snapped);
+-                if (uirenderer::Properties::einkGlyphs > 0) applyEinkGlyphs(&einkPaint);
++                if (glyphMode > 0) applyEinkGlyphs(&einkPaint, glyphMode);
+                 canvas->drawGlyphs(glyphFunc, glyphCount, einkPaint, x, y, totalAdvance);
+             }
+         } else {
+diff --git a/libs/hwui/pipeline/skia/ReorderBarrierDrawables.cpp b/libs/hwui/pipeline/skia/ReorderBarrierDrawables.cpp
+index b806dbe3..80f9811e 100644
+--- a/libs/hwui/pipeline/skia/ReorderBarrierDrawables.cpp
++++ b/libs/hwui/pipeline/skia/ReorderBarrierDrawables.cpp
+@@ -131,7 +131,7 @@ static SkColor multiplyAlpha(SkColor color, float alpha) {
+ 
+ // copied from FrameBuilder::deferShadow
+ void EndReorderBarrierDrawable::drawShadow(SkCanvas* canvas, RenderNodeDrawable* caster) {
+-    if (Properties::einkNoShadow) return;  // e-ink: every shadow; no CC_UNLIKELY
++    if (Properties::isEinkNoShadow()) return;  // e-ink: every shadow; no CC_UNLIKELY
+     const RenderProperties& casterProperties = caster->getNodeProperties();
+ 
+     if (casterProperties.getAlpha() <= 0.0f || casterProperties.getOutline().getAlpha() <= 0.0f ||
+diff --git a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+index 2e411f64..5c092478 100644
+--- a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
++++ b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+@@ -346,18 +346,20 @@ fun BrightnessSlider(
+                                     // E-ink: the inactive part of the track is as white as the
+                                     // shade, so draw the edge of the whole track.
+                                     val stroke = EinkSliderOutlineWidth.toPx()
+-                                    drawRoundRect(
+-                                        color = einkOutlineColor,
+-                                        topLeft = Offset(stroke / 2, stroke / 2),
+-                                        size = Size(size.width - stroke, size.height - stroke),
+-                                        // The line's centre runs stroke / 2 inside the edge.
+-                                        cornerRadius =
+-                                            CornerRadius(
+-                                                (SliderTrackRoundedCorner.toPx() - stroke / 2)
+-                                                    .coerceAtLeast(0f)
+-                                            ),
+-                                        style = Stroke(stroke),
+-                                    )
++                                    if (size.width > stroke && size.height > stroke) {
++                                        drawRoundRect(
++                                            color = einkOutlineColor,
++                                            topLeft = Offset(stroke / 2, stroke / 2),
++                                            size = Size(size.width - stroke, size.height - stroke),
++                                            // The line's centre runs stroke / 2 inside the edge.
++                                            cornerRadius =
++                                                CornerRadius(
++                                                    (SliderTrackRoundedCorner.toPx() - stroke / 2)
++                                                        .coerceAtLeast(0f)
++                                                ),
++                                            style = Stroke(stroke),
++                                        )
++                                    }
+                                 }
+ 
+                                 val yOffset = size.height / 2 - IconSize.toSize().height / 2
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+index 3a9574b2..cb874266 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+@@ -5,6 +5,7 @@
+ 
+ package com.android.systemui.shade;
+ 
++import android.app.ActivityManager;
+ import android.app.NotificationManager;
+ import android.content.Context;
+ import android.content.Intent;
+@@ -53,7 +54,6 @@ import java.time.ZoneId;
+ import java.time.temporal.ChronoUnit;
+ import java.util.ArrayList;
+ import java.util.Calendar;
+-import java.util.Date;
+ import java.util.HashSet;
+ import java.util.List;
+ import java.util.Locale;
+@@ -335,11 +335,14 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+                 Log.w(TAG, "notification icons", e);
+             }
+         }
+-        if (sameIconSpecs(mIconSpecs, nextSpecs) || sameIconSpecs(mWantedSpecs, nextSpecs)) {
++        if (sameIconSpecs(mWantedSpecs, nextSpecs)) {
+             return false;
+         }
+         mWantedSpecs.clear();
+         mWantedSpecs.addAll(nextSpecs);
++        if (sameIconSpecs(mIconSpecs, nextSpecs)) {
++            return false;
++        }
+ 
+         List<IconSpec> loadedSpecs = new ArrayList<>(nextSpecs.size());
+         List<Drawable> loadedIcons = new ArrayList<>(nextSpecs.size());
+@@ -364,11 +367,21 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         return changed;
+     }
+ 
++    private static boolean isAlertingVisible(StatusBarNotification sbn,
++            NotificationListenerService.Ranking ranking) {
++        if (sbn == null || ranking == null
++                || ranking.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
++            return false;
++        }
++        // Never on the lock screen (the app's or the user's choice): not on the sleep screen
++        // either, and never hold a notification wakelock for it.
++        return sbn.getNotification().visibility != android.app.Notification.VISIBILITY_SECRET
++                && ranking.getLockscreenVisibilityOverride()
++                        != android.app.Notification.VISIBILITY_SECRET;
++    }
++
+     private static boolean isAlerting(NotificationEntry entry) {
+-        StatusBarNotification sbn = entry.getSbn();
+-        NotificationListenerService.Ranking ranking = entry.getRanking();
+-        return sbn != null && ranking != null
+-                && ranking.getImportance() >= NotificationManager.IMPORTANCE_DEFAULT;
++        return isAlertingVisible(entry.getSbn(), entry.getRanking());
+     }
+ 
+     private static void collectFromPipelineEntry(PipelineEntry entry, Set<String> seen,
+@@ -399,13 +412,6 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+             List<IconSpec> specs, List<StatusBarNotification> sbns) {
+         if (!isAlerting(entry)) return false;
+         StatusBarNotification sbn = entry.getSbn();
+-        // Never on the lock screen (the app's or the user's choice): not on the sleep screen
+-        // either, also not for the moment before the keyguard's filter has run.
+-        if (sbn.getNotification().visibility == android.app.Notification.VISIBILITY_SECRET
+-                || entry.getRanking().getLockscreenVisibilityOverride()
+-                        == android.app.Notification.VISIBILITY_SECRET) {
+-            return false;
+-        }
+         String pkg = sbn.getPackageName();
+         if (seen.contains(pkg)) return false;
+         Icon icon = sbn.getNotification().getSmallIcon();
+@@ -436,8 +442,7 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+                 sbn = entry.getSbn();
+                 ranking = entry.getRanking();
+             }
+-            if (sbn == null || ranking == null
+-                    || ranking.getImportance() < NotificationManager.IMPORTANCE_DEFAULT) {
++            if (!isAlertingVisible(sbn, ranking)) {
+                 continue;
+             }
+             String pkg = sbn.getPackageName();
+@@ -554,7 +559,7 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         canvas.drawColor(bg);
+ 
+         Calendar now = Calendar.getInstance();
+-        final boolean is24 = DateFormat.is24HourFormat(mContext);
++        final boolean is24 = DateFormat.is24HourFormat(mContext, ActivityManager.getCurrentUser());
+         int hour = is24 ? now.get(Calendar.HOUR_OF_DAY) : now.get(Calendar.HOUR);
+         if (!is24 && hour == 0) hour = 12;
+         final String hours = String.format(Locale.ROOT, is24 ? "%02d" : "%d", hour);
+@@ -687,15 +692,17 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private String describeWhen(long now) {
+         final boolean running = mEventBegin <= now;
+         if (mEventAllDay) return dayLabel(running ? now : mEventBegin, now);
+-        final java.text.DateFormat time = DateFormat.getTimeFormat(mContext);
+-        final String start = time.format(new Date(mEventBegin));
++        final boolean is24 = DateFormat.is24HourFormat(mContext, ActivityManager.getCurrentUser());
++        final String timePattern = DateFormat.getBestDateTimePattern(
++                Locale.getDefault(), is24 ? "Hm" : "hm");
++        final String start = DateFormat.format(timePattern, mEventBegin).toString();
+         if (!running) {
+             return dayLabel(mEventBegin, now) + " " + start;
+         }
+         final ZoneId zone = ZoneId.systemDefault();
+         final LocalDate startDay = LocalDate.ofInstant(Instant.ofEpochMilli(mEventBegin), zone);
+         final LocalDate endDay = LocalDate.ofInstant(Instant.ofEpochMilli(mEventEnd), zone);
+-        final String end = time.format(new Date(mEventEnd));
++        final String end = DateFormat.format(timePattern, mEventEnd).toString();
+         if (startDay.equals(endDay)) {
+             return dayLabel(now, now) + " " + start + "\u2013" + end;
+         }
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java b/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
+index fc9994a1..d0354256 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
+@@ -66,12 +66,14 @@ final class EinkWeatherIcon {
+ 
+     /** The width {@link #draw} takes for this icon at this height. */
+     static float width(String kind, boolean day, float height) {
++        if (height <= 0f) return 0f;
+         CachedIcon icon = getIcon(kind, day);
+         RectF bare = icon.bare;
+-        if (bare == null || bare.isEmpty()) return 0;
++        if (bare == null || bare.isEmpty()) return 0f;
+         final float strokeUnits = height * STROKE_OF_HEIGHT
+                 / Math.min(height / bare.height(), height * 1.3f / bare.width());
+         RectF ink = inkBounds(icon.paths, icon.modes, strokeUnits);
++        if (ink == null || ink.isEmpty()) return 0f;
+         return ink.width() * Math.min(height / ink.height(), height * 1.3f / ink.width());
+     }
+ 
+@@ -81,6 +83,7 @@ final class EinkWeatherIcon {
+      */
+     static float draw(Canvas canvas, String kind, boolean day, float left, float centerY,
+             float height, int fg, int bg) {
++        if (height <= 0f) return 0f;
+         CachedIcon icon = getIcon(kind, day);
+         List<Path> paths = icon.paths;
+         List<Integer> modes = icon.modes;
+@@ -88,10 +91,11 @@ final class EinkWeatherIcon {
+         // Ink bounds in unit coordinates; strokes reach half their width beyond the path. The
+         // stroke is set in pixels, so size once without it and once with it.
+         RectF bare = icon.bare;
+-        if (bare == null || bare.isEmpty()) return 0;
++        if (bare == null || bare.isEmpty()) return 0f;
+         final float strokeUnits = height * STROKE_OF_HEIGHT
+                 / Math.min(height / bare.height(), height * 1.3f / bare.width());
+         RectF ink = inkBounds(paths, modes, strokeUnits);
++        if (ink == null || ink.isEmpty()) return 0f;
+         final float scale = Math.min(height / ink.height(), height * 1.3f / ink.width());
+ 
+         Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/ui/composable/UnifiedBattery.kt b/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/ui/composable/UnifiedBattery.kt
+index 9117ac43..fc8bdeff 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/ui/composable/UnifiedBattery.kt
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/ui/composable/UnifiedBattery.kt
+@@ -135,20 +135,48 @@ fun BatteryCanvas(
+                 }
+             }
+ 
++            if (EinkBattery.enabled && !isFull) {
++                drawPath(
++                    path = path.path,
++                    color = colors.attribution,
++                    style = Stroke(width = innerHeight / 4f),
++                )
++            }
++
+             // Now draw the glyphs
+-            var horizontalOffset = (BatteryFrame.innerWidth - totalWidth) / 2
+-            for (glyph in glyphs) {
+-                // Move the glyph to the right spot
+-                val verticalOffset = (BatteryFrame.innerHeight - glyph.height) / 2
+-                inset(
+-                    // Never try and inset more than half of the available size - see b/400246091.
+-                    minOf(horizontalOffset, size.width / 2),
+-                    minOf(verticalOffset, size.height / 2),
+-                ) {
+-                    glyph.draw(this, colors)
+-                }
++            fun drawAllGlyphs(glyphColors: BatteryColors) {
++                var horizontalOffset = (BatteryFrame.innerWidth - totalWidth) / 2
++                for (glyph in glyphs) {
++                    // Move the glyph to the right spot
++                    val verticalOffset = (BatteryFrame.innerHeight - glyph.height) / 2
++                    inset(
++                        // Never try and inset more than half of the available size - see b/400246091.
++                        minOf(horizontalOffset, size.width / 2),
++                        minOf(verticalOffset, size.height / 2),
++                    ) {
++                        glyph.draw(this, glyphColors)
++                    }
+ 
+-                horizontalOffset += glyph.width + INTER_GLYPH_PADDING_PX
++                    horizontalOffset += glyph.width + INTER_GLYPH_PADDING_PX
++                }
++            }
++            if (EinkBattery.enabled && !isFull && glyphs.isNotEmpty()) {
++                val fillEdge = if (level != null && level > 0) level.scaledLevel() else 0f
++                val unfilledColors =
++                    if (colors is BatteryColors.LightTheme) BatteryColors.DarkTheme.Default
++                    else BatteryColors.LightTheme.Default
++                if (fillEdge > 0f) {
++                    clipRect(0f, 0f, fillEdge, innerHeight) {
++                        drawAllGlyphs(colors)
++                    }
++                }
++                if (fillEdge < innerWidth) {
++                    clipRect(fillEdge, 0f, innerWidth, innerHeight) {
++                        drawAllGlyphs(unfilledColors)
++                    }
++                }
++            } else {
++                drawAllGlyphs(colors)
+             }
+         }
+     }
+diff --git a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
+index 4c90b5aa..3797e4d4 100644
+--- a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
++++ b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
+@@ -769,7 +769,7 @@ public class ThemeOverlayController implements CoreStartable, Dumpable {
+ 
+         private static final java.util.Set<String> FOREGROUND = java.util.Set.of(
+                 "primary", "secondary", "tertiary", "error", "outline", "outline_variant",
+-                "inverse_surface", "scrim", "shadow", "palette_key_color",
++                "inverse_surface", "scrim", "shadow", "control_activated", "control_normal",
+                 "shade_active", "clock_hour", "clock_minute", "clock_second", "weather_temp",
+                 "theme_app_ring", "brand_a", "brand_b", "brand_c", "brand_d");
+ 
+@@ -820,6 +820,7 @@ public class ThemeOverlayController implements CoreStartable, Dumpable {
+             }
+             if (name.equals("inverse_on_surface")) return Boolean.FALSE;
+             if (name.equals("inverse_primary")) return Boolean.FALSE;
++            if (name.startsWith("text_") && name.contains("_inverse")) return Boolean.FALSE;
+             if (FOREGROUND.contains(name)) return Boolean.TRUE;
+             // Accent containers are ink too: apps use them both as fills (selected chips, tonal
+             // buttons, which become solid black like active tiles) and as text colour on the
+diff --git a/services/core/java/com/android/server/power/PowerManagerService.java b/services/core/java/com/android/server/power/PowerManagerService.java
+index 15229c4a..a67bec55 100644
+--- a/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -5088,6 +5088,14 @@ public final class PowerManagerService extends SystemService
+         final int maxMs = SystemProperties.getInt(PROP_TOUCH_BOOST_MAX_MS, 2000);
+         final boolean disabled = isLaunchBoostDisabled();
+         synchronized (mTouchBoostLock) {
++            if (disabled) {
++                mTouchBoostUntil = 0;
++                mTouchDownCap = 0;
++                mFlingBoostUntil = 0;
++                mHandler.removeCallbacks(mTouchBoostExpired);
++                sendLaunchModeLocked(false, true);
++                return;
++            }
+             final long now = mClock.uptimeMillis();
+             final long until = now + Math.min(durationMs, maxMs);
+             if (until > mFlingBoostUntil) {
+@@ -5097,7 +5105,7 @@ public final class PowerManagerService extends SystemService
+                 return;
+             }
+             mTouchBoostUntil = mFlingBoostUntil;
+-            sendLaunchModeLocked(false, disabled);
++            sendLaunchModeLocked(false, false);
+             mHandler.removeCallbacks(mTouchBoostExpired);
+             mHandler.postDelayed(mTouchBoostExpired, mTouchBoostUntil - now + 1);
+         }
+@@ -5107,6 +5115,14 @@ public final class PowerManagerService extends SystemService
+         final int tailMs = SystemProperties.getInt(PROP_TOUCH_BOOST_MS, 0);
+         final boolean disabled = isLaunchBoostDisabled();
+         synchronized (mTouchBoostLock) {
++            if (disabled) {
++                mTouchBoostUntil = 0;
++                mTouchDownCap = 0;
++                mFlingBoostUntil = 0;
++                mHandler.removeCallbacks(mTouchBoostExpired);
++                sendLaunchModeLocked(false, true);
++                return;
++            }
+             if (tailMs <= 0 && mTouchBoostUntil == 0) {
+                 return;
+             }
+@@ -5126,7 +5142,7 @@ public final class PowerManagerService extends SystemService
+                 final long tailUntil = Math.min(mTouchDownCap, now + tailMs);
+                 mTouchBoostUntil = Math.max(tailUntil, mFlingBoostUntil);
+             }
+-            sendLaunchModeLocked(false, disabled);
++            sendLaunchModeLocked(false, false);
+             mHandler.removeCallbacks(mTouchBoostExpired);
+             if (mTouchBoostUntil > now) {
+                 mHandler.postDelayed(mTouchBoostExpired, mTouchBoostUntil - now + 1);
+-- 
+2.50.1 (Apple Git-155)
+

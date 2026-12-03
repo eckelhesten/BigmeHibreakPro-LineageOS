@@ -13,10 +13,18 @@
 # flavour instead of an scp per file; the checksums are computed on the server and verified here.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-H="root@${1:-$(hcloud server ip hibreak-build)}"
+HOST_ARG="${1:-${CI_HOST:-}}"
+[ -n "$HOST_ARG" ] || { echo "usage: fetch-artifacts.sh <server-ip> (or set CI_HOST)" >&2; exit 2; }
+H="root@$HOST_ARG"
 MODE="${FETCH_MODE:-all}"
 [[ "$MODE" == all || "$MODE" == logs ]] || { echo "FETCH_MODE must be all or logs, not $MODE" >&2; exit 2; }
-read -r -a SSH_ARR <<<"${SSH_OPTS:--o BatchMode=yes}"
+if [[ -n "${CI_IDENTITY:-}" || -n "${CI_KNOWN_HOSTS:-}" ]]; then
+  SSH_ARR=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=15)
+  [[ -n "${CI_IDENTITY:-}" ]] && SSH_ARR+=(-i "$CI_IDENTITY")
+  [[ -n "${CI_KNOWN_HOSTS:-}" ]] && SSH_ARR+=(-o "UserKnownHostsFile=$CI_KNOWN_HOSTS")
+else
+  read -r -a SSH_ARR <<<"${SSH_OPTS:--o BatchMode=yes}"
+fi
 CM_DIR=$(mktemp -d)
 trap 'ssh "${SSH_ARR[@]}" -o ControlPath="$CM_DIR/cm" -O exit "$H" >/dev/null 2>&1 || true; rm -rf "$CM_DIR"' EXIT
 SSH_ARR+=(-o ControlMaster=auto -o "ControlPath=$CM_DIR/cm" -o ControlPersist=120)

@@ -15,14 +15,10 @@ on fs
     chmod 0660 /sys/kernel/debug/eink_debug/clean_a2
     chmod 0660 /sys/kernel/debug/eink_debug/anti_flicker
     chmod 0660 /sys/kernel/debug/eink_debug/anti_alias
-
-on boot
-    # Front light channels, written by the HiBreakParts app (system uid)
-    chown system system /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_cold_light
-    chown system system /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_warm_light
-    chmod 0660 /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_cold_light
-    chmod 0660 /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_warm_light
-    # Stock defaults for the XRZ composer policy
+    # Apply before late-fs / boot starts hwcomposer, surfaceflinger, and bootanim so early boot
+    # already runs with clean_a2=1 (fast path) and stock XRZ properties.
+    write /sys/kernel/debug/eink_debug/clean_a2 1
+    write /sys/kernel/debug/eink_debug/anti_flicker 1
     setprop vendor.xrz.force_global_refresh_mode -1
     setprop vendor.xrz.hwc_idle 1
     setprop vendor.xrz.disable_eink_vsync 1
@@ -36,6 +32,21 @@ on boot
     # off. The other fixed settings (FAST for motion and typing, bleach 194 and crush 92 for the
     # 1-bit pass) are SurfaceFlinger's defaults; HiBreakParts used to set them all at its start.
     setprop vendor.xrz.hibreak_fast_greys 1
+    # system_server's signals for SurfaceFlinger's EinkMotion (awake, no finger on the screen or
+    # the fingerprint sensor, no unlock yet), created before SurfaceFlinger starts: its watcher
+    # threads wait on them from the start instead of looking for them every 500 ms until the
+    # first write, and it doesn't search for them on every frame meanwhile.
+    setprop vendor.xrz.hibreak_sleep 0
+    setprop vendor.xrz.hibreak_touch 0
+    setprop vendor.xrz.hibreak_finger 0
+    setprop vendor.xrz.hibreak_unlock 0
+
+on boot
+    # Front light channels, written by the HiBreakParts app (system uid)
+    chown system system /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_cold_light
+    chown system system /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_warm_light
+    chmod 0660 /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_cold_light
+    chmod 0660 /sys/devices/platform/11d01000.i2c7/i2c-7/7-0036/lm3630a_warm_light
 
 # The kernel's own ghost cleanup (eink_debug/clean_a2). It is off after boot; the stock framework
 # switches it on. It is much more than a cleanup: only with it on do whole-panel DU/A2 updates run

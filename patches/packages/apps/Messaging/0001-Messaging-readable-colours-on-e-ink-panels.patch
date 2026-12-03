@@ -1,4 +1,4 @@
-From d76f61c984f47edf1e9b52f493b4f814b1498964 Mon Sep 17 00:00:00 2001
+From 55b5df099843dd050bcb7b5ee2037136c90415d7 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Mon, 30 Nov 2026 22:05:22 +0100
 Subject: [PATCH] Messaging: readable colours on e-ink panels
@@ -34,15 +34,50 @@ overlay that turned contact colours off.
 
 Change-Id: I687de2e24be9bdcec40cd49a055cd731fda95cb1
 ---
+ .../android/messaging/BugleApplication.java   |  7 ++
  .../datamodel/media/AvatarRequest.java        | 34 ++++++++-
- .../messaging/ui/AudioAttachmentView.java     | 12 +++-
- .../messaging/ui/ConversationDrawables.java   | 48 ++++++++++++-
- .../conversation/ConversationMessageView.java | 50 ++++++++++++-
+ .../media/AvatarRequestDescriptor.java        | 13 ++++
+ .../datamodel/media/MediaCacheManager.java    |  7 ++
+ .../messaging/ui/AudioAttachmentView.java     | 25 ++++++-
+ .../messaging/ui/ConversationDrawables.java   | 53 +++++++++++++-
+ .../ConversationFastScroller.java             |  4 ++
+ .../conversation/ConversationMessageView.java | 70 +++++++++++++++++--
  .../ConversationListItemView.java             |  7 +-
  src/com/android/messaging/util/EinkUi.java    | 70 +++++++++++++++++++
- 6 files changed, 211 insertions(+), 10 deletions(-)
+ 10 files changed, 278 insertions(+), 12 deletions(-)
  create mode 100644 src/com/android/messaging/util/EinkUi.java
 
+diff --git a/src/com/android/messaging/BugleApplication.java b/src/com/android/messaging/BugleApplication.java
+index 829d4f5..2eefa7c 100644
+--- a/src/com/android/messaging/BugleApplication.java
++++ b/src/com/android/messaging/BugleApplication.java
+@@ -31,12 +31,15 @@ import android.telephony.CarrierConfigManager;
+ import androidx.annotation.NonNull;
+ 
+ import com.android.messaging.datamodel.DataModel;
++import com.android.messaging.datamodel.media.BugleMediaCacheManager;
++import com.android.messaging.datamodel.media.MediaCacheManager;
+ import com.android.messaging.receiver.SmsReceiver;
+ import com.android.messaging.sms.BugleApnSettingsLoader;
+ import com.android.messaging.sms.BugleUserAgentInfoLoader;
+ import com.android.messaging.sms.MmsConfig;
+ import com.android.messaging.ui.ConversationDrawables;
+ import com.android.messaging.util.BuglePrefsKeys;
++import com.android.messaging.util.EinkUi;
+ import com.android.messaging.util.LogUtil;
+ import com.android.messaging.util.PhoneUtils;
+ import com.android.messaging.util.Trace;
+@@ -70,6 +73,10 @@ public class BugleApplication extends Application implements UncaughtExceptionHa
+         // Update conversation drawables when changing writing systems
+         // (Right-To-Left / Left-To-Right)
+         ConversationDrawables.get().updateDrawables();
++        if (EinkUi.ENABLED) {
++            // Drop cached ink/paper letter avatars on theme changes so old colours are reclaimed.
++            MediaCacheManager.get().evictCacheById(BugleMediaCacheManager.AVATAR_IMAGE_CACHE);
++        }
+     }
+ 
+     // Called by the "real" factory from FactoryImpl.register() (i.e. not run in tests)
 diff --git a/src/com/android/messaging/datamodel/media/AvatarRequest.java b/src/com/android/messaging/datamodel/media/AvatarRequest.java
 index d3915fe..62b62d3 100644
 --- a/src/com/android/messaging/datamodel/media/AvatarRequest.java
@@ -115,8 +150,59 @@ index d3915fe..62b62d3 100644
          if (!TextUtils.isEmpty(identifier) &&
                  mContext.getResources().getBoolean(R.bool.contact_colors)) {
              int idcolor = Math.abs(identifier.hashCode()) % mColors.length();
+diff --git a/src/com/android/messaging/datamodel/media/AvatarRequestDescriptor.java b/src/com/android/messaging/datamodel/media/AvatarRequestDescriptor.java
+index 220d26a..aed1874 100644
+--- a/src/com/android/messaging/datamodel/media/AvatarRequestDescriptor.java
++++ b/src/com/android/messaging/datamodel/media/AvatarRequestDescriptor.java
+@@ -20,8 +20,10 @@ package com.android.messaging.datamodel.media;
+ import android.content.Context;
+ import android.net.Uri;
+ 
++import com.android.messaging.Factory;
+ import com.android.messaging.util.Assert;
+ import com.android.messaging.util.AvatarUriUtil;
++import com.android.messaging.util.EinkUi;
+ import com.android.messaging.util.ImageUtils;
+ import com.android.messaging.util.UriUtil;
+ 
+@@ -47,6 +49,17 @@ public class AvatarRequestDescriptor extends UriImageRequestDescriptor {
+                 AvatarUriUtil.isAvatarUri(uri));
+     }
+ 
++    @Override
++    public String getKey() {
++        final String key = super.getKey();
++        if (key == null || !EinkUi.ENABLED) {
++            return key;
++        }
++        // E-ink: ink/paper invert across dark-mode toggles; key cached avatars by ink colour.
++        final int ink = EinkUi.ink(Factory.get().getApplicationContext());
++        return key + KEY_PART_DELIMITER + Integer.toHexString(ink);
++    }
++
+     @Override
+     public MediaRequest<ImageResource> buildSyncMediaRequest(final Context context) {
+         final String avatarType = uri == null ? null : AvatarUriUtil.getAvatarType(uri);
+diff --git a/src/com/android/messaging/datamodel/media/MediaCacheManager.java b/src/com/android/messaging/datamodel/media/MediaCacheManager.java
+index ccc4cfe..5790b99 100644
+--- a/src/com/android/messaging/datamodel/media/MediaCacheManager.java
++++ b/src/com/android/messaging/datamodel/media/MediaCacheManager.java
+@@ -47,6 +47,13 @@ public abstract class MediaCacheManager implements MemoryCache {
+         mCaches.clear();
+     }
+ 
++    public synchronized void evictCacheById(final int id) {
++        final MediaCache<?> cache = mCaches.get(id);
++        if (cache != null) {
++            cache.destroy();
++        }
++    }
++
+     public synchronized MediaCache<?> getOrCreateMediaCacheById(final int id) {
+         MediaCache<?> cache = mCaches.get(id);
+         if (cache == null) {
 diff --git a/src/com/android/messaging/ui/AudioAttachmentView.java b/src/com/android/messaging/ui/AudioAttachmentView.java
-index dc5f353..096478c 100644
+index dc5f353..0b699f7 100644
 --- a/src/com/android/messaging/ui/AudioAttachmentView.java
 +++ b/src/com/android/messaging/ui/AudioAttachmentView.java
 @@ -41,6 +41,7 @@ import com.android.messaging.R;
@@ -127,20 +213,43 @@ index dc5f353..096478c 100644
  import com.android.messaging.util.LogUtil;
  import com.android.messaging.util.UiUtils;
  
-@@ -163,7 +164,11 @@ public class AudioAttachmentView extends LinearLayout {
+@@ -152,18 +153,33 @@ public class AudioAttachmentView extends LinearLayout {
+      */
+     public void bindMessagePartData(final MessagePartData messagePartData,
+             final boolean incoming, final boolean showAsSelected) {
++        bindMessagePartData(messagePartData, incoming, showAsSelected, false /* isError */);
++    }
++
++    public void bindMessagePartData(final MessagePartData messagePartData,
++            final boolean incoming, final boolean showAsSelected, final boolean isError) {
+         Assert.isTrue(messagePartData == null ||
+                 ContentType.isAudioType(messagePartData.getContentType()));
+         final Uri contentUri = (messagePartData == null) ? null : messagePartData.getContentUri();
+-        bind(contentUri, incoming, showAsSelected);
++        bind(contentUri, incoming, showAsSelected, isError);
+     }
+ 
+     public void bind(
+             final Uri dataSourceUri, final boolean incoming, final boolean showAsSelected) {
++        bind(dataSourceUri, incoming, showAsSelected, false /* isError */);
++    }
++
++    public void bind(
++            final Uri dataSourceUri, final boolean incoming, final boolean showAsSelected,
++            final boolean isError) {
          final String currentUriString = (mDataSourceUri == null) ? "" : mDataSourceUri.toString();
          final String newUriString = (dataSourceUri == null) ? "" : dataSourceUri.toString();
          final int themeColor = ConversationDrawables.get().getConversationThemeColor();
 -        final boolean useIncomingStyle = incoming || showAsSelected;
-+        // E-ink: the bubble is ink or paper by EinkUi.isInkBubble (a selected incoming one is
-+        // paper), and the player's colours follow it.
++        // E-ink: the bubble is ink or paper by EinkUi.isInkBubble (a selected incoming one or an
++        // incoming download error is paper), and the player's colours follow it.
 +        final boolean useIncomingStyle = EinkUi.ENABLED
-+                ? EinkUi.isInkBubble(showAsSelected, incoming, false)
++                ? EinkUi.isInkBubble(showAsSelected, incoming, isError)
 +                : incoming || showAsSelected;
          final boolean visualStyleChanged = mThemeColor != themeColor ||
                  mUseIncomingStyle != useIncomingStyle;
  
-@@ -323,7 +328,10 @@ public class AudioAttachmentView extends LinearLayout {
+@@ -323,7 +339,10 @@ public class AudioAttachmentView extends LinearLayout {
              return;
          }
  
@@ -153,7 +262,7 @@ index dc5f353..096478c 100644
          } else {
              mChronometer.setTextColor(getResources().getColor(R.color.message_text_color_outgoing));
 diff --git a/src/com/android/messaging/ui/ConversationDrawables.java b/src/com/android/messaging/ui/ConversationDrawables.java
-index a9f30c4..13fb95b 100644
+index a9f30c4..f7ca49e 100644
 --- a/src/com/android/messaging/ui/ConversationDrawables.java
 +++ b/src/com/android/messaging/ui/ConversationDrawables.java
 @@ -19,12 +19,15 @@ package com.android.messaging.ui;
@@ -233,30 +342,74 @@ index a9f30c4..13fb95b 100644
          return incoming ? mIncomingAudioProgressBackgroundDrawable :
              mOutgoingAudioProgressBackgroundDrawable;
      }
-@@ -166,7 +208,7 @@ public class ConversationDrawables {
+@@ -166,8 +208,13 @@ public class ConversationDrawables {
      public Drawable getFastScrollThumbDrawable(final boolean pressed) {
          if (pressed) {
              return ImageUtils.getTintedDrawable(mContext, mFastScrollThumbPressedDrawable,
 -                    mThemeColor);
 +                    EinkUi.ENABLED ? EinkUi.ink(mContext) : mThemeColor);
          } else {
++            if (EinkUi.ENABLED) {
++                // E-ink: #42000000 dithers grey in light mode and vanishes on black in dark mode.
++                return ImageUtils.getTintedDrawable(mContext, mFastScrollThumbDrawable,
++                        EinkUi.ink(mContext));
++            }
              return mFastScrollThumbDrawable;
          }
-@@ -175,6 +217,8 @@ public class ConversationDrawables {
+     }
+@@ -175,6 +222,8 @@ public class ConversationDrawables {
      public Drawable getFastScrollPreviewDrawable(boolean positionRight) {
          Drawable protoDrawable = positionRight ? mFastScrollPreviewDrawableRight :
              mFastScrollPreviewDrawableLeft;
 -        return ImageUtils.getTintedDrawable(mContext, protoDrawable, mThemeColor);
-+        // E-ink: the preview's letter is white (fastscroll_preview_text_color).
++        // E-ink: match ink (ConversationFastScroller sets the preview text to paper).
 +        return ImageUtils.getTintedDrawable(mContext, protoDrawable,
-+                EinkUi.ENABLED ? Color.BLACK : mThemeColor);
++                EinkUi.ENABLED ? EinkUi.ink(mContext) : mThemeColor);
      }
  }
+diff --git a/src/com/android/messaging/ui/conversation/ConversationFastScroller.java b/src/com/android/messaging/ui/conversation/ConversationFastScroller.java
+index 7366b91..4787600 100644
+--- a/src/com/android/messaging/ui/conversation/ConversationFastScroller.java
++++ b/src/com/android/messaging/ui/conversation/ConversationFastScroller.java
+@@ -43,6 +43,7 @@ import androidx.recyclerview.widget.RecyclerView.ViewHolder;
+ import com.android.messaging.R;
+ import com.android.messaging.datamodel.data.ConversationMessageData;
+ import com.android.messaging.ui.ConversationDrawables;
++import com.android.messaging.util.EinkUi;
+ import com.android.messaging.util.Dates;
+ 
+ /**
+@@ -158,6 +159,9 @@ public class ConversationFastScroller extends RecyclerView.OnScrollListener impl
+     public void refreshConversationThemeColor() {
+         mPreviewTextView.setBackground(
+                 ConversationDrawables.get().getFastScrollPreviewDrawable(mPosRight));
++        if (EinkUi.ENABLED) {
++            mPreviewTextView.setTextColor(EinkUi.paper(mPreviewTextView.getContext()));
++        }
+         final StateListDrawable drawable = new StateListDrawable();
+         drawable.addState(new int[]{ android.R.attr.state_pressed },
+                 ConversationDrawables.get().getFastScrollThumbDrawable(true /* pressed */));
 diff --git a/src/com/android/messaging/ui/conversation/ConversationMessageView.java b/src/com/android/messaging/ui/conversation/ConversationMessageView.java
-index c58dd0e..0f4eb09 100644
+index c58dd0e..2908851 100644
 --- a/src/com/android/messaging/ui/conversation/ConversationMessageView.java
 +++ b/src/com/android/messaging/ui/conversation/ConversationMessageView.java
-@@ -66,6 +66,7 @@ import com.android.messaging.ui.VideoThumbnailView;
+@@ -17,6 +17,7 @@
+ package com.android.messaging.ui.conversation;
+ 
+ import android.content.Context;
++import android.content.res.ColorStateList;
+ import android.content.res.Resources;
+ import android.database.Cursor;
+ import android.graphics.Rect;
+@@ -37,6 +38,7 @@ import android.view.View;
+ import android.view.ViewGroup;
+ import android.view.WindowManager;
+ import android.widget.FrameLayout;
++import android.widget.ImageView;
+ import android.widget.ImageView.ScaleType;
+ import android.widget.LinearLayout;
+ import android.widget.TextView;
+@@ -66,6 +68,7 @@ import com.android.messaging.ui.VideoThumbnailView;
  import com.android.messaging.util.AccessibilityUtil;
  import com.android.messaging.util.Assert;
  import com.android.messaging.util.AvatarUriUtil;
@@ -264,7 +417,27 @@ index c58dd0e..0f4eb09 100644
  import com.android.messaging.util.ImageUtils;
  import com.android.messaging.util.LinkifyHelper;
  import com.android.messaging.util.OsUtil;
-@@ -440,9 +441,15 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+@@ -114,6 +117,8 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+ 
+     private boolean mOneOnOne;
+     private ConversationMessageViewHost mHost;
++    private int mEinkPaper;
++    private int mEinkInk;
+ 
+     public ConversationMessageView(final Context context, final AttributeSet attrs) {
+         super(context, attrs);
+@@ -241,6 +246,10 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+      */
+     public void bind(final Cursor cursor, final boolean oneOnOne, final String selectedMessageId) {
+         mOneOnOne = oneOnOne;
++        if (EinkUi.ENABLED) {
++            mEinkPaper = EinkUi.paper(getContext());
++            mEinkInk = EinkUi.ink(getContext());
++        }
+ 
+         // Update our UI model
+         mData.bind(cursor);
+@@ -440,9 +449,18 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
                      R.string.incoming_sim_name_text, subscriptionEntry.displayName) :
                          subscriptionEntry.displayName;
              mSimNameView.setText(simNameText);
@@ -272,9 +445,12 @@ index c58dd0e..0f4eb09 100644
 -                    R.color.timestamp_text_incoming, getContext().getTheme()) :
 -                    subscriptionEntry.displayColor);
 +            if (EinkUi.ENABLED) {
-+                // E-ink: a SIM's colour is a dither or paper on the panel.
-+                mSimNameView.setTextColor(showSimIconAsIncoming && isEinkInkBubble()
-+                        ? EinkUi.paper(getContext()) : EinkUi.ink(getContext()));
++                // E-ink: a SIM's colour is a dither or paper on the panel. Follow the bubble
++                // whenever metadata sits inside it (including selected outgoing bubbles).
++                final boolean insideBubble = !mData.hasAttachments()
++                        || shouldShowMessageTextBubble();
++                mSimNameView.setTextColor(insideBubble && isEinkInkBubble()
++                        ? mEinkPaper : mEinkInk);
 +            } else {
 +                mSimNameView.setTextColor(showSimIconAsIncoming ? getResources().getColor(
 +                        R.color.timestamp_text_incoming, getContext().getTheme()) :
@@ -283,7 +459,7 @@ index c58dd0e..0f4eb09 100644
              mSimNameView.setVisibility(VISIBLE);
          } else {
              mSimNameView.setText(null);
-@@ -950,6 +957,10 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+@@ -950,6 +968,10 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
              }
          }
          final Resources.Theme theme = getContext().getTheme();
@@ -294,7 +470,7 @@ index c58dd0e..0f4eb09 100644
          final int messageColor = getResources().getColor(messageColorResId, theme);
          mMessageTextView.setTextColor(messageColor);
          mMessageTextView.setLinkTextColor(messageColor);
-@@ -970,6 +981,31 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+@@ -970,6 +992,36 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
          mSenderNameTextView.setTextColor(getResources().getColor(timestampColorResId, theme));
      }
  
@@ -305,17 +481,22 @@ index c58dd0e..0f4eb09 100644
 +     * below attachments, outside any bubble, is ink. The texts say what a status means.
 +     */
 +    private void updateEinkTextAppearance() {
-+        final int ink = EinkUi.ink(getContext());
-+        final int onBubble = isEinkInkBubble() ? EinkUi.paper(getContext()) : ink;
++        final int ink = mEinkInk != 0 ? mEinkInk : EinkUi.ink(getContext());
++        final int paper = mEinkPaper != 0 ? mEinkPaper : EinkUi.paper(getContext());
++        final int onBubble = isEinkInkBubble() ? paper : ink;
 +        mMessageTextView.setTextColor(onBubble);
 +        mMessageTextView.setLinkTextColor(onBubble);
 +        mSubjectText.setTextColor(onBubble);
 +        mTitleTextView.setTextColor(onBubble);
 +        mMmsInfoTextView.setTextColor(onBubble);
 +        final boolean outsideBubble = mData.hasAttachments() && !shouldShowMessageTextBubble();
-+        mStatusTextView.setTextColor(outsideBubble ? ink : onBubble);
++        final int metadataColor = outsideBubble ? ink : onBubble;
++        mStatusTextView.setTextColor(metadataColor);
 +        mSubjectLabel.setTextColor(onBubble);
-+        mSenderNameTextView.setTextColor(outsideBubble ? ink : onBubble);
++        mSenderNameTextView.setTextColor(metadataColor);
++        if (mDeliveredBadge instanceof ImageView) {
++            ((ImageView) mDeliveredBadge).setImageTintList(ColorStateList.valueOf(metadataColor));
++        }
 +    }
 +
 +    private boolean isEinkInkBubble() {
@@ -326,14 +507,25 @@ index c58dd0e..0f4eb09 100644
      /**
       * If we don't know the size of the image, we want to show it in a fixed-sized frame to
       * avoid janks when the image is loaded and resized. Otherwise, we can set the imageview to
-@@ -1107,6 +1143,14 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+@@ -1074,7 +1126,8 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
+         @Override
+         public void bindView(final View view, final MessagePartData attachment) {
+             final AudioAttachmentView audioView = (AudioAttachmentView) view;
+-            audioView.bindMessagePartData(attachment, mData.getIsIncoming(), isSelected());
++            audioView.bindMessagePartData(attachment, mData.getIsIncoming(), isSelected(),
++                    mData.hasIncomingErrorStatus());
+             audioView.setBackground(ConversationDrawables.get().getBubbleDrawable(
+                     isSelected(), mData.getIsIncoming(), mData.hasIncomingErrorStatus(),
+                     mData.getSenderContactLookupKey()));
+@@ -1107,6 +1160,15 @@ public class ConversationMessageView extends FrameLayout implements View.OnClick
                          : R.color.timestamp_text_outgoing;
              }
              Resources.Theme theme = getContext().getTheme();
 +            if (EinkUi.ENABLED) {
 +                // E-ink: see updateEinkTextAppearance.
-+                final int onBubble = isEinkInkBubble()
-+                        ? EinkUi.paper(getContext()) : EinkUi.ink(getContext());
++                final int ink = mEinkInk != 0 ? mEinkInk : EinkUi.ink(getContext());
++                final int paper = mEinkPaper != 0 ? mEinkPaper : EinkUi.paper(getContext());
++                final int onBubble = isEinkInkBubble() ? paper : ink;
 +                personView.setNameTextColor(onBubble);
 +                personView.setDetailsTextColor(onBubble);
 +                return;

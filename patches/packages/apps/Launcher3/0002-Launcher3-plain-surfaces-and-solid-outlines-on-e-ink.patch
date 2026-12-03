@@ -1,4 +1,4 @@
-From 1442ccd514668fe525f723819f2de8ebd79c8ac2 Mon Sep 17 00:00:00 2001
+From 150cb9ec3b1a24921c48b3b7b1790b9d3d68af9d Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Sat, 14 Nov 2026 14:51:59 +0100
 Subject: [PATCH] Launcher3: plain surfaces and solid outlines on e-ink
@@ -15,19 +15,20 @@ two-tone palette):
 
 Change-Id: I2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e
 ---
- .../task/thumbnail/TaskContentView.kt         |  17 +++
- .../task/thumbnail/TaskThumbnailView.kt       |  21 ++++
- .../views/TaskThumbnailViewDeprecated.java    |  10 ++
+ .../task/thumbnail/TaskContentView.kt         |  19 +++
+ .../task/thumbnail/TaskThumbnailView.kt       |  23 +++
+ .../views/TaskThumbnailViewDeprecated.java    |  12 ++
  .../allapps/ActivityAllAppsContainerView.java |   5 +
- .../search/AppsSearchContainerLayout.java     |   6 +
- .../android/launcher3/popup/ArrowPopup.java   |   5 +
- src/com/android/launcher3/util/EinkUi.kt      | 110 ++++++++++++++++++
+ .../search/AppsSearchContainerLayout.java     |  15 ++
+ src/com/android/launcher3/folder/Folder.java  |   5 +
+ .../android/launcher3/popup/ArrowPopup.java   |   7 +-
+ src/com/android/launcher3/util/EinkUi.kt      | 141 ++++++++++++++++++
  src/com/android/launcher3/util/Themes.java    |  12 ++
- 8 files changed, 186 insertions(+)
+ 9 files changed, 238 insertions(+), 1 deletion(-)
  create mode 100644 src/com/android/launcher3/util/EinkUi.kt
 
 diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt b/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
-index dabb20b..53520c3 100644
+index dabb20b..ad0ceff 100644
 --- a/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
 +++ b/quickstep/src/com/android/quickstep/task/thumbnail/TaskContentView.kt
 @@ -45,6 +45,7 @@ import androidx.core.view.isInvisible
@@ -38,7 +39,7 @@ index dabb20b..53520c3 100644
  import com.android.launcher3.util.KFloatProperty
  import com.android.launcher3.util.MultiPropertyDelegate
  import com.android.launcher3.util.MultiPropertyFactory
-@@ -256,6 +257,22 @@ class TaskContentView @JvmOverloads constructor(context: Context, attrs: Attribu
+@@ -256,6 +257,24 @@ class TaskContentView @JvmOverloads constructor(context: Context, attrs: Attribu
  
      override fun draw(canvas: Canvas) {
          super.draw(canvas)
@@ -46,6 +47,8 @@ index dabb20b..53520c3 100644
 +            // E-ink: the page behind the cards is as white as most apps, so outline the card.
 +            val rect = outlineBounds ?: bounds
 +            val expansion = outlineExpansion.toInt()
++            val safeScaleX = if (scaleX > 0f) scaleX.coerceAtLeast(0.25f) else 1f
++            val safeScaleY = if (scaleY > 0f) scaleY.coerceAtLeast(0.25f) else 1f
 +            EinkUi.drawOutline(
 +                this,
 +                canvas,
@@ -53,16 +56,16 @@ index dabb20b..53520c3 100644
 +                rect.top.toFloat() - expansion,
 +                rect.right.toFloat() + expansion,
 +                rect.bottom.toFloat() + expansion,
-+                if (scaleX > 0f) (cornerRadius + expansion) / scaleX else cornerRadius + expansion,
-+                if (scaleY > 0f) (cornerRadius + expansion) / scaleY else cornerRadius + expansion,
-+                scaleX,
++                (cornerRadius + expansion) / safeScaleX,
++                (cornerRadius + expansion) / safeScaleY,
++                safeScaleX,
 +            )
 +        }
          if (isFocusable()) {
              focusBorderAnimator.drawBorder(canvas)
          }
 diff --git a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
-index b6928ae..513f1fc 100644
+index b6928ae..8cbf05e 100644
 --- a/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
 +++ b/quickstep/src/com/android/quickstep/task/thumbnail/TaskThumbnailView.kt
 @@ -17,6 +17,7 @@
@@ -81,7 +84,7 @@ index b6928ae..513f1fc 100644
  import com.android.launcher3.util.MultiPropertyFactory
  import com.android.launcher3.util.ViewPool
  import com.android.quickstep.task.thumbnail.TaskThumbnailUiState.BackgroundOnly
-@@ -110,6 +112,25 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
+@@ -110,6 +112,27 @@ class TaskThumbnailView : FrameLayout, ViewPool.Reusable {
              }
      }
  
@@ -90,6 +93,8 @@ index b6928ae..513f1fc 100644
 +        if (EinkUi.ENABLED && !enableRefactorTaskContentView()) {
 +            // E-ink: the page behind the cards is as white as most apps, so outline the card.
 +            val rect = outlineBounds ?: bounds
++            val safeScaleX = if (scaleX > 0f) scaleX.coerceAtLeast(0.25f) else 1f
++            val safeScaleY = if (scaleY > 0f) scaleY.coerceAtLeast(0.25f) else 1f
 +            EinkUi.drawOutline(
 +                this,
 +                canvas,
@@ -97,9 +102,9 @@ index b6928ae..513f1fc 100644
 +                rect.top.toFloat(),
 +                rect.right.toFloat(),
 +                rect.bottom.toFloat(),
-+                if (scaleX > 0f) cornerRadius / scaleX else cornerRadius,
-+                if (scaleY > 0f) cornerRadius / scaleY else cornerRadius,
-+                scaleX,
++                cornerRadius / safeScaleX,
++                cornerRadius / safeScaleY,
++                safeScaleX,
 +            )
 +        }
 +    }
@@ -108,7 +113,7 @@ index b6928ae..513f1fc 100644
          uiState = Uninitialized
          if (!enableRefactorTaskContentView()) {
 diff --git a/quickstep/src/com/android/quickstep/views/TaskThumbnailViewDeprecated.java b/quickstep/src/com/android/quickstep/views/TaskThumbnailViewDeprecated.java
-index a39100e..05e8680 100644
+index a39100e..f4877a2 100644
 --- a/quickstep/src/com/android/quickstep/views/TaskThumbnailViewDeprecated.java
 +++ b/quickstep/src/com/android/quickstep/views/TaskThumbnailViewDeprecated.java
 @@ -46,6 +46,7 @@ import androidx.core.graphics.ColorUtils;
@@ -119,14 +124,16 @@ index a39100e..05e8680 100644
  import com.android.launcher3.util.SystemUiController;
  import com.android.launcher3.util.SystemUiController.SystemUiControllerFlags;
  import com.android.launcher3.util.ViewPool;
-@@ -291,6 +292,15 @@ public class TaskThumbnailViewDeprecated extends View implements ViewPool.Reusab
+@@ -291,6 +292,17 @@ public class TaskThumbnailViewDeprecated extends View implements ViewPool.Reusab
  
      public void drawOnCanvas(Canvas canvas, float x, float y, float width, float height,
              float cornerRadius) {
 +        drawContentOnCanvas(canvas, x, y, width, height, cornerRadius);
 +        if (EinkUi.ENABLED) {
 +            // E-ink: the page behind the cards is as white as most apps, so outline the card.
-+            EinkUi.drawOutline(this, canvas, x, y, width, height, cornerRadius, cornerRadius, 1f);
++            float scale = getScaleX() * (mTaskView != null ? mTaskView.getScaleX() : 1f);
++            EinkUi.drawOutline(this, canvas, x, y, width, height, cornerRadius, cornerRadius,
++                    scale);
 +        }
 +    }
 +
@@ -159,10 +166,18 @@ index 9cdbf45..c80201d 100644
              return;
          }
 diff --git a/src/com/android/launcher3/allapps/search/AppsSearchContainerLayout.java b/src/com/android/launcher3/allapps/search/AppsSearchContainerLayout.java
-index 9018dc6..b7f9f0e 100644
+index 9018dc6..930ad0e 100644
 --- a/src/com/android/launcher3/allapps/search/AppsSearchContainerLayout.java
 +++ b/src/com/android/launcher3/allapps/search/AppsSearchContainerLayout.java
-@@ -44,6 +44,7 @@ import com.android.launcher3.allapps.PrivateProfileManager;
+@@ -24,6 +24,7 @@ import static com.android.launcher3.icons.IconNormalizer.ICON_VISIBLE_AREA_FACTO
+ 
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.res.Configuration;
+ import android.graphics.Rect;
+ import android.text.Selection;
+ import android.text.SpannableStringBuilder;
+@@ -44,6 +45,7 @@ import com.android.launcher3.allapps.PrivateProfileManager;
  import com.android.launcher3.allapps.SearchUiManager;
  import com.android.launcher3.search.SearchCallback;
  import com.android.launcher3.util.ApiWrapper;
@@ -170,7 +185,7 @@ index 9018dc6..b7f9f0e 100644
  import com.android.launcher3.views.ActivityContext;
  
  import java.util.ArrayList;
-@@ -83,6 +84,11 @@ public class AppsSearchContainerLayout extends ExtendedEditText
+@@ -83,6 +85,19 @@ public class AppsSearchContainerLayout extends ExtendedEditText
  
          mContentOverlap =
                  getResources().getDimensionPixelSize(R.dimen.all_apps_search_bar_content_overlap);
@@ -179,11 +194,42 @@ index 9018dc6..b7f9f0e 100644
 +            // E-ink: the search box is as white as the app list around it.
 +            EinkUi.outline(this);
 +        }
++    }
++
++    @Override
++    protected void onConfigurationChanged(Configuration newConfig) {
++        super.onConfigurationChanged(newConfig);
++        if (EinkUi.ENABLED) {
++            EinkUi.outline(this);
++        }
+     }
+ 
+     @Override
+diff --git a/src/com/android/launcher3/folder/Folder.java b/src/com/android/launcher3/folder/Folder.java
+index 02bca42..9e80d2f 100644
+--- a/src/com/android/launcher3/folder/Folder.java
++++ b/src/com/android/launcher3/folder/Folder.java
+@@ -103,6 +103,7 @@ import com.android.launcher3.logging.StatsLogManager;
+ import com.android.launcher3.logging.StatsLogManager.StatsLogger;
+ import com.android.launcher3.model.data.FolderInfo;
+ import com.android.launcher3.model.data.ItemInfo;
++import com.android.launcher3.util.EinkUi;
+ import com.android.launcher3.model.data.WorkspaceItemFactory;
+ import com.android.launcher3.model.data.WorkspaceItemInfo;
+ import com.android.launcher3.pageindicators.PageIndicatorDots;
+@@ -291,6 +292,10 @@ public class Folder extends AbstractFloatingView implements ClipPathView, DragSo
+                 ResourcesCompat.getDrawable(getResources(),
+                         R.drawable.round_rect_folder, getContext().getTheme()));
+         mBackground.setCallback(this);
++        if (EinkUi.ENABLED) {
++            // E-ink: the folder's paper surface needs a solid ink outline over the workspace.
++            EinkUi.outline(this);
++        }
      }
  
      @Override
 diff --git a/src/com/android/launcher3/popup/ArrowPopup.java b/src/com/android/launcher3/popup/ArrowPopup.java
-index 56c4fb1..ebf7210 100644
+index 56c4fb1..8a8d68b 100644
 --- a/src/com/android/launcher3/popup/ArrowPopup.java
 +++ b/src/com/android/launcher3/popup/ArrowPopup.java
 @@ -51,6 +51,7 @@ import com.android.launcher3.R;
@@ -205,12 +251,21 @@ index 56c4fb1..ebf7210 100644
                  }
  
                  setChildColor(view, backgroundColor, colorAnimator);
+@@ -371,7 +376,7 @@ public abstract class ArrowPopup<T extends Context & ActivityContext>
+                     mOutlineRadius, getMeasuredWidth(), getMeasuredHeight(),
+                     mArrowOffsetHorizontal, -mArrowOffsetVertical,
+                     !mIsAboveIcon, mIsLeftAligned,
+-                    mArrowColor));
++                    EinkUi.ENABLED ? EinkUi.inkColor(getContext()) : mArrowColor));
+             setElevation(mElevation);
+             mArrow.setElevation(mElevation);
+         }
 diff --git a/src/com/android/launcher3/util/EinkUi.kt b/src/com/android/launcher3/util/EinkUi.kt
 new file mode 100644
-index 0000000..a707e20
+index 0000000..cd87145
 --- /dev/null
 +++ b/src/com/android/launcher3/util/EinkUi.kt
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,141 @@
 +/*
 + * Copyright (C) 2026 The LineageOS Project
 + *
@@ -233,10 +288,15 @@ index 0000000..a707e20
 +import android.graphics.Canvas
 +import android.graphics.Color
 +import android.graphics.Paint
++import android.graphics.drawable.Drawable
++import android.graphics.drawable.DrawableWrapper
 +import android.graphics.drawable.GradientDrawable
++import android.graphics.drawable.LayerDrawable
 +import android.util.Log
 +import android.util.TypedValue
 +import android.view.View
++import com.android.launcher3.R
++import com.android.launcher3.icons.GraphicsUtils
 +
 +/**
 + * The launcher's look on e-ink panels (debug.sysui.eink_palette=1, the property SystemUI uses for
@@ -246,6 +306,7 @@ index 0000000..a707e20
 +object EinkUi {
 +
 +    private const val OUTLINE_DP = 2f
++    private const val MIN_OUTLINE_SCALE = 0.25f
 +
 +    @JvmField
 +    val ENABLED: Boolean =
@@ -261,13 +322,25 @@ index 0000000..a707e20
 +
 +    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 +
-+    private fun isNight(context: Context) = context.resources.configuration.isNightModeActive
++    /**
++     * Resolves dark surface polarity from the context's Launcher theme (including dark wallpaper
++     * themes in light mode) without calling back into [Themes.getAttrColor].
++     */
++    private fun isDark(context: Context): Boolean {
++        if (Themes.getAttrBoolean(context, R.attr.isMainColorDark)) return true
++        val text = GraphicsUtils.getAttrColor(context, android.R.attr.textColorPrimary)
++        if (Color.alpha(text) != 0) {
++            val luma = 0.299 * Color.red(text) + 0.587 * Color.green(text) + 0.114 * Color.blue(text)
++            return luma >= 128.0
++        }
++        return context.resources.configuration.isNightModeActive
++    }
 +
 +    /** The colour of plain surfaces. */
-+    @JvmStatic fun paperColor(context: Context) = if (isNight(context)) Color.BLACK else Color.WHITE
++    @JvmStatic fun paperColor(context: Context) = if (isDark(context)) Color.BLACK else Color.WHITE
 +
 +    /** The colour of text and outlines. */
-+    @JvmStatic fun inkColor(context: Context) = if (isNight(context)) Color.WHITE else Color.BLACK
++    @JvmStatic fun inkColor(context: Context) = if (isDark(context)) Color.WHITE else Color.BLACK
 +
 +    /** The outline width in pixels. */
 +    @JvmStatic
@@ -278,16 +351,27 @@ index 0000000..a707e20
 +            context.resources.displayMetrics,
 +        )
 +
-+    /** Gives a shape drawable a solid outline. Other drawables are left as they are. */
++    private fun findGradientDrawable(drawable: Drawable?): GradientDrawable? =
++        when (drawable) {
++            is GradientDrawable -> drawable
++            is DrawableWrapper -> findGradientDrawable(drawable.drawable)
++            is LayerDrawable -> {
++                var found: GradientDrawable? = null
++                for (i in 0 until drawable.numberOfLayers) {
++                    found = findGradientDrawable(drawable.getDrawable(i))
++                    if (found != null) break
++                }
++                found
++            }
++            else -> null
++        }
++
++    /** Gives a shape drawable (including wrapped/layered shapes) a solid outline. */
 +    @JvmStatic
 +    fun outline(view: View) {
-+        val background = view.background
-+        if (background is GradientDrawable) {
-+            (background.mutate() as GradientDrawable).setStroke(
-+                Math.round(outlineWidth(view.context)),
-+                inkColor(view.context),
-+            )
-+        }
++        val background = view.background?.mutate() ?: return
++        findGradientDrawable(background)
++            ?.setStroke(Math.round(outlineWidth(view.context)), inkColor(view.context))
 +    }
 +
 +    /**
@@ -306,7 +390,9 @@ index 0000000..a707e20
 +        radiusY: Float,
 +        scale: Float,
 +    ) {
-+        val width = outlineWidth(view.context) / (if (scale > 0f) scale else 1f)
++        val safeScale = if (scale > 0f) scale.coerceAtLeast(MIN_OUTLINE_SCALE) else 1f
++        val width = outlineWidth(view.context) / safeScale
++        if (right - left <= width || bottom - top <= width) return
 +        val half = width / 2f
 +        paint.strokeWidth = width
 +        paint.color = inkColor(view.context)

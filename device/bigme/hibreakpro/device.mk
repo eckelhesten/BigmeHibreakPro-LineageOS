@@ -38,6 +38,32 @@ PRODUCT_PACKAGES += \
 
 # Device parts: front light (brightness -> LM3630A warm/cold) and e-ink quick settings tiles
 PRODUCT_PACKAGES += HiBreakParts
+PRODUCT_DEXPREOPT_SPEED_APPS += \
+    HiBreakParts \
+    Settings \
+    TrebuchetQuickStep
+
+# 8 GB RAM Dalvik heap (AOSP 6 GB+ profile) and USAP pool. Placed in PRODUCT_PRODUCT_PROPERTIES
+# because /product/etc/build.prop loads after stock /vendor/build.prop (which ships 2 GB-class
+# heapminfree=512k / heapmaxfree=8m / heaptargetutilization=0.75).
+PRODUCT_PRODUCT_PROPERTIES += \
+    dalvik.vm.heapstartsize=16m \
+    dalvik.vm.heapgrowthlimit=256m \
+    dalvik.vm.heapsize=512m \
+    dalvik.vm.heaptargetutilization=0.5 \
+    dalvik.vm.heapminfree=8m \
+    dalvik.vm.heapmaxfree=32m \
+    dalvik.vm.usap_pool_enabled=true
+
+# SurfaceFlinger's RenderEngine: stock /vendor/build.prop sets debug.renderengine.backend=skiagl.
+# Android 16 runs every RenderEngine threaded and only logs that the non-threaded "skiagl" is
+# unsupported, but the engine still treats itself as non-threaded and then never keeps the GPU
+# textures of layer buffers: with forced client composition it imported every layer's buffer
+# again on every frame (perfetto, scrolling Settings, 2026-12-03: 4.4 imports per frame, 0.64 ms
+# each, ~2.8 ms of the 9.2 ms a frame takes; RenderEngine AHB/BackendTexture cache size 0).
+# skiaglthreaded is the same GL backend with its texture cache on. Product props load last.
+PRODUCT_PRODUCT_PROPERTIES += \
+    debug.renderengine.backend=skiaglthreaded
 
 # Bluetooth audio on the system side (bta/Android.bp): the vendor's A2DP module only works with
 # MediaTek's Bluetooth stack.

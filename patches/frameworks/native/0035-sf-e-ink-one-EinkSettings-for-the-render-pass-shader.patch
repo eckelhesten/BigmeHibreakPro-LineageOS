@@ -1,0 +1,1538 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:00:31 +0100
+Subject: [PATCH 35/37] sf: e-ink: one EinkSettings for the render pass,
+ shaders in their own file
+
+The pass's ~30 settings were written out three times (Output's EinkTunables
+and EinkEnhance, DisplaySettings' eink* fields) and copied field by field
+twice, with a hand-written operator== over all of them for the client
+composition cache. A field missed there lets the cache reuse a frame
+rendered for another mode. The defaults had drifted too (gamma 1.25 in two
+places, 2.0 and 2.4 in the property loader).
+
+- renderengine/EinkSettings.h: the pass in one struct, defaults = the
+  shipped values (pass off until filled in), defaulted operator==.
+  DisplaySettings holds it as `eink` and compares it as a whole.
+- Output: the tunables hold an EinkSettings; per frame only the mode, the
+  FAST grey curve and map and the inversion change. Same results: old and
+  new code run side by side over 200,000 random property sequences gave
+  identical settings and damage padding.
+- skia/EinkShaders.h: the three SkSL programs, so the bench
+  (scripts/eink-bench/sksl_check.py) reads exactly what ships.
+
+No behaviour change.
+---
+ .../include/renderengine/DisplaySettings.h    |  98 +----
+ .../include/renderengine/EinkSettings.h       |  99 +++++
+ .../include/renderengine/EinkTrack.h          |   2 +-
+ libs/renderengine/skia/EinkPageTracker.h      |   4 +-
+ libs/renderengine/skia/EinkShaders.h          | 286 ++++++++++++++
+ libs/renderengine/skia/SkiaRenderEngine.cpp   | 365 +++---------------
+ libs/renderengine/skia/SkiaRenderEngine.h     |   2 +-
+ .../include/compositionengine/impl/Output.h   |   5 +-
+ .../CompositionEngine/src/Output.cpp          | 323 ++++++----------
+ .../surfaceflinger/ScreenCaptureOutput.cpp    |   3 +-
+ 10 files changed, 559 insertions(+), 628 deletions(-)
+ create mode 100644 libs/renderengine/include/renderengine/EinkSettings.h
+ create mode 100644 libs/renderengine/skia/EinkShaders.h
+
+diff --git a/libs/renderengine/include/renderengine/DisplaySettings.h b/libs/renderengine/include/renderengine/DisplaySettings.h
+index dcfa66d..e3808d7 100644
+--- a/libs/renderengine/include/renderengine/DisplaySettings.h
++++ b/libs/renderengine/include/renderengine/DisplaySettings.h
+@@ -21,6 +21,7 @@
+ #include <iosfwd>
+ 
+ #include <math/mat4.h>
++#include <renderengine/EinkSettings.h>
+ #include <renderengine/PrintMatrix.h>
+ #include <ui/DisplayId.h>
+ #include <ui/GraphicTypes.h>
+@@ -68,83 +69,8 @@ struct DisplaySettings {
+     // ignore it. Some draws (e.g. screen decorations) may need it, though.
+     bool deviceHandlesColorTransform = false;
+ 
+-    // E-ink (Bigme HiBreak Pro): the settings that the render pass below shares across its
+-    // modes. Each pixel looks at the darkest and lightest value around it (rings of taps at
+-    // einkEnhanceRadius, in pixels, and multiples of it). Where that range is large (from
+-    // einkEnhanceT1, fully at einkEnhanceT2) the pixel goes to the dark or the light side,
+-    // whichever it is nearer, so anti-aliased edges become hard and wide strokes stay solid.
+-    // einkGate0/1: only where most taps sit on one of the two sides (text and lines on a flat
+-    // background, not the continuous tones of a photo); einkGate1 = 0 turns that test off.
+-    // einkEnhanceStrength is how far towards that side the pixel goes (1 = all the way);
+-    // SurfaceFlinger leaves the pass out (einkRender 0) when it is 0.
+-    float einkEnhanceStrength = 0.f;
+-    float einkEnhanceRadius = 3.5f;
+-    float einkEnhanceT1 = 0.04f;
+-    float einkEnhanceT2 = 0.12f;
+-    float einkGate0 = 0.55f;
+-    float einkGate1 = 0.80f;
+-
+-    // E-ink render pass (einkRender = 3): the frame is turned
+-    // into exactly what the panel shows, so the kernel's own dither has nothing left to do and
+-    // passes it unchanged (docs/lessons-learned.md).
+-    // - einkMode 0 (NORMAL): anti-aliased edges snap to the local extremes; thin strokes
+-    //   (pixels whose surroundings out to 3 * einkEnhanceRadius are mostly on the other side
+-    //   of the local mid level, einkMinority0/1) go to pure black or white, so text of any grey
+-    //   or weight is solid while wide fills keep their tone; low-contrast steps between light
+-    //   flat tones (cards, fields, separators: range einkContour0 to einkContourMax, light side
+-    //   from einkContourLight) become a 1-px line, dotted below einkContourSolid; then the tone
+-    //   curve and an ordered blue-noise dither to pure black and white.
+-    // - einkMode 1 (FAST, motion): tone curve and dither only, cheap, still pure black and
+-    //   white (the A2 waveform isn't dithered by the kernel: greys would become partial drives).
+-    // - einkMode 2 (HD, CLEAN): 16 levels, 16 * level + 4, ordered dither between levels.
+-    // einkMinTone: strokes lighter than this keep their tone instead (1 = every stroke solid; e.g.
+-    // 0.35 leaves links of web pages grey). einkKnock: a dithered fill pixel touching a light
+-    // label becomes white, so white text on grey or coloured buttons gets a clear 1-px margin.
+-    // einkInvert: the frame's lightness is inverted first (per app, for apps that are always dark).
+-    // Tone curve: (luma - 0.04) / 0.92, light greys from einkBleach up go to white (1 = off),
+-    // greys below einkCrush to black (0 = off), then to the power einkGamma (einkGamma16 in
+-    // mode 2): the panel's dot gain makes dithered greys darker than their share of white.
+-    int32_t einkRender = 0;
+-    int32_t einkMode = 0;
+-    float einkMinority0 = 0.50f;
+-    float einkMinority1 = 0.65f;
+-    float einkMinSpread = 0.25f;
+-    float einkContour0 = 0.03f;
+-    float einkContourMax = 0.32f;
+-    float einkContourLight = 0.75f;
+-    float einkContourSolid = 0.10f;
+-    float einkBleach = 0.76f;
+-    float einkCrush = 0.36f;
+-    float einkGamma = 1.25f;
+-    float einkGamma16 = 1.25f;
+-    // Panel level for each of the 16 steps of einkMode 2, 4 bits per step (step k in bits
+-    // 4k..4k+3).
+-    // Identity for HD/CLEAN; for greys in FAST (A2) a map measured on the panel skips levels
+-    // that A2's proportional drives don't reach reliably.
+-    uint64_t einkLevelMap = 0xFEDCBA9876543210ull;
+-    // Upper white point of einkMode 2 (0.995 clips PAPER 0xFEFEFE to white while keeping
+-    // #F5F5F5 and #EFEAE2 distinct) and darkening drop for its 1-px light-step contour (0 = off).
+-    float einkWhite16 = 0.995f;
+-    float einkContour16 = 0.30f;
+-    // Edge-aware anti-aliasing in einkMode 2: suppress blue-noise dithering on steep
+-    // high-contrast edges and trim faint outer/inner AA fringes before gamma.
+-    bool einkEdgeNoDither = true;
+-    float einkEdgeTrim = 0.08f;
+-    float einkMinTone = 1.f;
+-    bool einkKnock = true;
+-    bool einkInvert = false;
+-    // E-ink: compose into an offscreen surface that the pass reads directly, instead of
+-    // snapshotting the client target (a full-frame copy per frame). debug.sf.eink.offscreen.
+-    bool einkOffscreen = true;
+-    // E-ink page tracking for SurfaceFlinger's EinkMotion (Reading), for the panel's frames
+-    // only: 0 = none (screenshots, other displays); 1 = a frame for the panel in a page mode,
+-    // kept as the reference for the next one; 2 = the same, and the share of 16x16 blocks that
+-    // differ from the reference is measured (a frame EinkMotion holds back as a page turn);
+-    // 3 = a frame for the panel outside a page mode (FAST, a reader's menu, Default): the
+-    // reference is unknown from here on. The result: renderengine/EinkTrack.h.
+-    int32_t einkTrack = 0;
+-
+-    bool einkPass() const { return einkRender >= 3; }
++    // E-ink (Bigme HiBreak Pro): the render pass for the panel (renderengine/EinkSettings.h).
++    EinkSettings eink;
+ 
+     // An additional orientation flag to be applied after clipping the output.
+     // By way of example, this may be used for supporting fullscreen screenshot
+@@ -195,23 +121,7 @@ static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings&
+             lhs.orientation == rhs.orientation &&
+             lhs.targetLuminanceNits == rhs.targetLuminanceNits &&
+             lhs.dimmingStage == rhs.dimmingStage && lhs.renderIntent == rhs.renderIntent &&
+-            lhs.einkEnhanceStrength == rhs.einkEnhanceStrength &&
+-            lhs.einkEnhanceRadius == rhs.einkEnhanceRadius &&
+-            lhs.einkEnhanceT1 == rhs.einkEnhanceT1 && lhs.einkEnhanceT2 == rhs.einkEnhanceT2 &&
+-            lhs.einkGate0 == rhs.einkGate0 && lhs.einkGate1 == rhs.einkGate1 &&
+-            lhs.einkRender == rhs.einkRender && lhs.einkMode == rhs.einkMode &&
+-            lhs.einkMinority0 == rhs.einkMinority0 && lhs.einkMinority1 == rhs.einkMinority1 &&
+-            lhs.einkMinSpread == rhs.einkMinSpread && lhs.einkContour0 == rhs.einkContour0 &&
+-            lhs.einkContourMax == rhs.einkContourMax &&
+-            lhs.einkContourLight == rhs.einkContourLight &&
+-            lhs.einkContourSolid == rhs.einkContourSolid && lhs.einkBleach == rhs.einkBleach &&
+-            lhs.einkCrush == rhs.einkCrush && lhs.einkGamma == rhs.einkGamma &&
+-            lhs.einkGamma16 == rhs.einkGamma16 && lhs.einkLevelMap == rhs.einkLevelMap &&
+-            lhs.einkWhite16 == rhs.einkWhite16 && lhs.einkContour16 == rhs.einkContour16 &&
+-            lhs.einkEdgeNoDither == rhs.einkEdgeNoDither && lhs.einkEdgeTrim == rhs.einkEdgeTrim &&
+-            lhs.einkMinTone == rhs.einkMinTone &&
+-            lhs.einkKnock == rhs.einkKnock && lhs.einkInvert == rhs.einkInvert &&
+-            lhs.einkOffscreen == rhs.einkOffscreen && lhs.einkTrack == rhs.einkTrack;
++            lhs.eink == rhs.eink;
+ }
+ 
+ static const char* orientation_to_string(uint32_t orientation) {
+diff --git a/libs/renderengine/include/renderengine/EinkSettings.h b/libs/renderengine/include/renderengine/EinkSettings.h
+new file mode 100644
+index 0000000..182b686
+--- /dev/null
++++ b/libs/renderengine/include/renderengine/EinkSettings.h
+@@ -0,0 +1,99 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace android::renderengine {
++
++// E-ink (Bigme HiBreak Pro): SurfaceFlinger's e-ink render pass, one per composition of the panel
++// (DisplaySettings::eink). The frame is turned into exactly what the panel shows, so the kernel's
++// own dither has nothing left to do and passes it unchanged (docs/lessons-learned.md, section 8).
++// SurfaceFlinger fills it from the debug.sf.eink* properties (CompositionEngine Output.cpp); the
++// defaults below are the shipped values, except that the pass is off (render 0) until it is
++// filled in, so screenshots and other displays get none.
++//
++// - mode 0 (NORMAL, DU, dithered to 1 bit by the kernel): anti-aliased edges snap to the local
++//   extremes (rings of taps at `radius` px and multiples of it; from range t1, fully at t2; only
++//   where most taps sit on one of the two sides, gate0..gate1, gate1 = 0 = no test; `strength`
++//   is how far, 1 = all the way); thin strokes (pixels whose surroundings out to 3 * radius are
++//   mostly on the other side of the local mid level, minority0..minority1) go to pure black or
++//   white, so text of any grey or weight is solid while wide fills keep their tone; low-contrast
++//   steps between light flat tones (range contour0 to contourMax, light side from contourLight)
++//   become a 1-px line, dotted below contourSolid; then the tone curve and an ordered blue-noise
++//   dither to pure black and white. minTone: strokes lighter than this keep their tone (1 = every
++//   stroke solid). knock: a dithered fill pixel touching a light label becomes white.
++// - mode 1 (FAST without greys): tone curve and dither only, cheap, pure black and white (A2 isn't
++//   dithered by the kernel: greys would become partial drives).
++// - mode 2 (HD, CLEAN, and FAST with greys): 16 levels with an ordered dither between them. Level
++//   0 is written as 0, level 15 as 250, levels 1..14 as 16 * level + 2 (no stray dots from the
++//   kernel's Y1 and Y4 dithers, docs/lessons-learned.md, section 7). levelMap: the panel level
++//   for each step (4 bits per step, step k in bits 4k..4k+3): identity, except for greys in FAST,
++//   where a map measured on the panel skips levels A2's proportional drives don't reach. white16:
++//   upper white point (0.995 clips PAPER 0xFEFEFE to white while keeping #F5F5F5 and #EFEAE2
++//   distinct). contour16: darkening of its 1-px light-step contour (0 = off). edgeNoDither and
++//   edgeTrim: no dither on steep high-contrast edges, faint anti-aliasing fringes trimmed.
++// Tone curve: (luma - 0.04) / 0.92; light greys from `bleach` up go to white (1 = off), greys
++// below `crush` to black (0 = off); then to the power `gamma` (`gamma16` in mode 2): the panel's
++// dot gain makes dithered greys darker than their share of white. invert: the frame's lightness
++// is inverted first (per app, for apps that are always dark).
++struct EinkSettings {
++    // The pass: 3 = on, anything below = none.
++    int32_t render = 0;
++    int32_t mode = 0;
++    float strength = 0.f;
++    float radius = 3.5f;
++    float t1 = 0.04f;
++    float t2 = 0.12f;
++    float gate0 = 0.55f;
++    float gate1 = 0.80f;
++    float minority0 = 0.50f;
++    float minority1 = 0.65f;
++    float minSpread = 0.25f;
++    float contour0 = 0.03f;
++    float contourMax = 0.32f;
++    float contourLight = 0.75f;
++    float contourSolid = 0.10f;
++    float bleach = 194.f / 255.f;
++    float crush = 92.f / 255.f;
++    float gamma = 2.0f;
++    float gamma16 = 2.4f;
++    uint64_t levelMap = 0xFEDCBA9876543210ull;
++    float white16 = 0.995f;
++    float contour16 = 0.30f;
++    bool edgeNoDither = true;
++    float edgeTrim = 0.08f;
++    float minTone = 1.f;
++    bool knock = true;
++    bool invert = false;
++    // Compose into an offscreen surface that the pass reads directly, instead of snapshotting the
++    // client target (a full-frame copy per frame). debug.sf.eink.offscreen.
++    bool offscreen = true;
++    // Page tracking for SurfaceFlinger's EinkMotion (Reading), for the panel's frames only:
++    // 0 = none (screenshots, other displays); 1 = a frame for the panel in a page mode, kept as
++    // the reference for the next one; 2 = the same, and the share of 16x16 blocks that differ
++    // from the reference is measured (a frame EinkMotion holds back as a page turn); 3 = a frame
++    // for the panel outside a page mode (FAST, a reader's menu, Default): the reference is
++    // unknown from here on. The result: renderengine/EinkTrack.h.
++    int32_t track = 0;
++
++    bool pass() const { return render >= 3; }
++
++    bool operator==(const EinkSettings&) const = default;
++};
++
++} // namespace android::renderengine
+diff --git a/libs/renderengine/include/renderengine/EinkTrack.h b/libs/renderengine/include/renderengine/EinkTrack.h
+index c8a601f..67646d4 100644
+--- a/libs/renderengine/include/renderengine/EinkTrack.h
++++ b/libs/renderengine/include/renderengine/EinkTrack.h
+@@ -23,7 +23,7 @@ namespace android::renderengine {
+ // E-ink page tracking: how much of the panel's picture a frame changed, measured on the composed
+ // pixels by RenderEngine (skia/EinkPageTracker) for SurfaceFlinger's EinkMotion, which decides
+ // from it whether a held page turn is a new page. What a frame asks for is
+-// DisplaySettings::einkTrack. This is the channel between them; all of it is thread-safe.
++// EinkSettings::track. This is the channel between them; all of it is thread-safe.
+ class EinkTrack {
+ public:
+     // SurfaceFlinger, before a frame is composed: the frame's token.
+diff --git a/libs/renderengine/skia/EinkPageTracker.h b/libs/renderengine/skia/EinkPageTracker.h
+index a01ad52..4f60df3 100644
+--- a/libs/renderengine/skia/EinkPageTracker.h
++++ b/libs/renderengine/skia/EinkPageTracker.h
+@@ -24,12 +24,12 @@
+ 
+ namespace android::renderengine::skia {
+ 
+-// E-ink page tracking (DisplaySettings::einkTrack, renderengine/EinkTrack.h): keeps the panel's
++// E-ink page tracking (EinkSettings::track, renderengine/EinkTrack.h): keeps the panel's
+ // last composed picture as the reference and, for a frame that asks for it, measures the share of
+ // 16x16 blocks that differ from it. Used by SkiaRenderEngine under its rendering mutex.
+ class EinkPageTracker {
+ public:
+-    // A composition for the panel: `track` is its DisplaySettings::einkTrack (1 = keep, 2 =
++    // A composition for the panel: `track` is its EinkSettings::track (1 = keep, 2 =
+     // measure and keep, 3 = not a page mode: forget the reference), `frame` the composed picture
+     // (null: none), `like` the client target (for new surfaces in its GPU context). Publishes the
+     // result for the frame being composed (EinkTrack::publish).
+diff --git a/libs/renderengine/skia/EinkShaders.h b/libs/renderengine/skia/EinkShaders.h
+new file mode 100644
+index 0000000..a66658c
+--- /dev/null
++++ b/libs/renderengine/skia/EinkShaders.h
+@@ -0,0 +1,286 @@
++/*
++ * Copyright 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++// The e-ink render pass shaders, in a file of their own so that the bench
++// (scripts/eink-bench/sksl_check.py) runs exactly these against its prototypes.
++
++namespace android::renderengine::skia {
++
++// E-ink render pass (renderengine/EinkSettings.h). One pass over the composed frame; its
++// output is exactly what the panel shows (pure black/white, or 16 levels in mode 2). Three
++// specialized SkRuntimeEffects, one per EinkSettings::mode, so the GPU (Mali-G68) carries only
++// the register footprint of the one it runs: mode 0 (NORMAL), mode 1 (FAST without greys) and
++// mode 2 (16 levels: HD, CLEAN, and FAST with greys, which is everything in the Default profile).
++// Prototype and scores: scripts/eink-bench (variants.py render_v3).
++inline constexpr char kEinkRenderSkSL[] = R"(
++    uniform shader img;
++    uniform shader noise;
++    uniform float r;
++    uniform float t1;
++    uniform float t2;
++    uniform float g0;
++    uniform float g1;
++    uniform float m0;
++    uniform float m1;
++    uniform float ms;
++    uniform float ms06;
++    uniform float flatThresh;
++    uniform float c0;
++    uniform float cmax;
++    uniform float clight;
++    uniform float csolid;
++    uniform float bleach;
++    uniform float bleach1;
++    uniform float crush;
++    uniform float crush06;
++    uniform float gamma;
++    uniform float strength;
++    uniform float mtone;
++    uniform float knock;
++    uniform half3 lumaW;
++    uniform half lumaB;
++    half luma(float2 p) {
++        return dot(img.eval(p).rgb, lumaW) + lumaB;
++    }
++    half onSide(half t, half lo, half hi, half e) {
++        return (t - lo <= e || hi - t <= e) ? 1.0 : 0.0;
++    }
++    half other(half t, half mid, bool dark) {
++        return dark ? (t > mid ? 1.0 : 0.0) : (t < mid ? 1.0 : 0.0);
++    }
++    half tone(half y) {
++        half t = saturate((y - 0.04) / 0.92);
++        if (bleach < 1.0) {
++            t = mix(t, 1.0, smoothstep(bleach, bleach1, y));
++        }
++        if (crush > 0.0) {
++            t *= smoothstep(crush06, crush, y);
++        }
++        return t <= 0.0 ? 0.0 : t >= 1.0 ? 1.0 : pow(t, gamma);
++    }
++    half4 main(float2 xy) {
++        half l = luma(xy);
++        half a0 = luma(xy + r * float2(1.0, 0.0));
++        half a1 = luma(xy + r * float2(0.5, 0.866));
++        half a2 = luma(xy + r * float2(-0.5, 0.866));
++        half a3 = luma(xy + r * float2(-1.0, 0.0));
++        half a4 = luma(xy + r * float2(-0.5, -0.866));
++        half a5 = luma(xy + r * float2(0.5, -0.866));
++        half b0 = luma(xy + r * float2(1.732, 1.0));
++        half b1 = luma(xy + r * float2(0.0, 2.0));
++        half b2 = luma(xy + r * float2(-1.732, 1.0));
++        half b3 = luma(xy + r * float2(-1.732, -1.0));
++        half b4 = luma(xy + r * float2(0.0, -2.0));
++        half b5 = luma(xy + r * float2(1.732, -1.0));
++        half lo = min(min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), min(b0, b1))), min(min(min(b2, b3), min(b4, b5)), l));
++        half hi = max(max(max(max(a0, a1), max(a2, a3)), max(max(a4, a5), max(b0, b1))), max(max(max(b2, b3), max(b4, b5)), l));
++        half spread = hi - lo;
++        half y = l;
++        bool line = false;
++        bool knocked = false;
++        // A flat pixel (most of a page) has no edge to snap (spread > t1), no stroke to push
++        // (spread > ms * 0.6) and no contour or knockout (spread >= c0, >= ms): it is only
++        // toned, with the same result as the full test.
++        if (spread >= flatThresh) {
++            half mid = 0.5 * (lo + hi);
++            half e = 0.25 * spread;
++            half n = 1.0 + onSide(a0, lo, hi, e) + onSide(a1, lo, hi, e) + onSide(a2, lo, hi, e) +
++                       onSide(a3, lo, hi, e) + onSide(a4, lo, hi, e) + onSide(a5, lo, hi, e) +
++                       onSide(b0, lo, hi, e) + onSide(b1, lo, hi, e) + onSide(b2, lo, hi, e) +
++                       onSide(b3, lo, hi, e) + onSide(b4, lo, hi, e) + onSide(b5, lo, hi, e);
++            half gate = g1 > 0.0 ? smoothstep(g0, g1, n / 13.0) : 1.0;
++            bool dark = l < mid;
++            // anti-aliased edges to the nearer local extreme
++            half s = smoothstep(t1, t2, spread) * gate * strength;
++            y = mix(l, dark ? lo : hi, s);
++            // thin strokes (mostly surrounded by the other side) to pure black or white;
++            // skip the 6 outer-ring fetches on flat/photo pixels where push is guaranteed 0
++            half push = 0.0;
++            if (spread > ms06 && gate > 0.0 && !(dark && lo > mtone)) {
++                half k0 = luma(xy + r * float2(2.598, 1.5));
++                half k1 = luma(xy + r * float2(0.0, 3.0));
++                half k2 = luma(xy + r * float2(-2.598, 1.5));
++                half k3 = luma(xy + r * float2(-2.598, -1.5));
++                half k4 = luma(xy + r * float2(0.0, -3.0));
++                half k5 = luma(xy + r * float2(2.598, -1.5));
++                half o = other(a0, mid, dark) + other(a1, mid, dark) + other(a2, mid, dark) +
++                           other(a3, mid, dark) + other(a4, mid, dark) + other(a5, mid, dark) +
++                           other(b0, mid, dark) + other(b1, mid, dark) + other(b2, mid, dark) +
++                           other(b3, mid, dark) + other(b4, mid, dark) + other(b5, mid, dark) +
++                           other(k0, mid, dark) + other(k1, mid, dark) + other(k2, mid, dark) +
++                           other(k3, mid, dark) + other(k4, mid, dark) + other(k5, mid, dark);
++                push = smoothstep(m0, m1, o / 18.0) * smoothstep(ms06, ms, spread) * gate *
++                        strength;
++                y = mix(y, dark ? 0.0 : 1.0, push);
++            }
++            if (dark) {
++                bool wantContour = spread >= c0 && spread < cmax && hi >= clight;
++                // gate > 0.5 keeps knockout off high-contrast edges inside photos
++                bool wantKnock = knock > 0.5 && push < 0.5 && spread >= ms && gate > 0.5;
++                if (wantContour || wantKnock) {
++                    half n4 = max(max(luma(xy + float2(1.0, 0.0)), luma(xy - float2(1.0, 0.0))),
++                                  max(luma(xy + float2(0.0, 1.0)), luma(xy - float2(0.0, 1.0))));
++                    if (n4 >= mid) {
++                        // low-contrast steps between light flat tones: a 1-px line on the darker
++                        // side (dotted below csolid)
++                        if (wantContour) {
++                            float2 ip = floor(xy);
++                            line = spread >= csolid || mod(ip.x + ip.y, 2.0) < 0.5;
++                        }
++                        // a dithered fill pixel touching a light label: clear 1-px margin
++                        knocked = wantKnock;
++                    }
++                }
++            }
++        }
++        half t = line ? 0.0 : tone(y);
++        if (knocked && t > 0.0 && t < 1.0) {
++            t = 1.0;
++        }
++        // Black and white need no threshold (it lies strictly inside (0, 1)).
++        if (t <= 0.0) return half4(0.0, 0.0, 0.0, 1.0);
++        if (t >= 1.0) return half4(1.0);
++        // the map holds round(rank / 16) as 0..255: thresholds strictly inside (0, 1)
++        half th = (noise.eval(xy).r * 255.0 + 0.5) / 256.0;
++        half v = t > th ? 1.0 : 0.0;
++        return half4(v, v, v, 1.0);
++    }
++)";
++
++inline constexpr char kEinkRenderFastSkSL[] = R"(
++    uniform shader img;
++    uniform shader noise;
++    uniform float bleach;
++    uniform float bleach1;
++    uniform float crush;
++    uniform float crush06;
++    uniform float gamma;
++    uniform half3 lumaW;
++    uniform half lumaB;
++    half4 main(float2 xy) {
++        half y = dot(img.eval(xy).rgb, lumaW) + lumaB;
++        half t = saturate((y - 0.04) / 0.92);
++        if (bleach < 1.0) {
++            t = mix(t, 1.0, smoothstep(bleach, bleach1, y));
++        }
++        if (crush > 0.0) {
++            t *= smoothstep(crush06, crush, y);
++        }
++        if (t <= 0.0) return half4(0.0, 0.0, 0.0, 1.0);
++        if (t >= 1.0) return half4(1.0);
++        t = pow(t, gamma);
++        half th = (noise.eval(xy).r * 255.0 + 0.5) / 256.0;
++        half v = t > th ? 1.0 : 0.0;
++        return half4(v, v, v, 1.0);
++    }
++)";
++
++inline constexpr char kEinkRenderHdSkSL[] = R"(
++    uniform shader img;
++    uniform shader noise;
++    uniform float gamma16;
++    uniform float invSpan;
++    uniform float c0;
++    uniform float cmax;
++    uniform float clight;
++    uniform float cdrop;
++    uniform float contourLo;
++    uniform float contourHi;
++    uniform float edgeNoDither;
++    uniform float edgeTrim;
++    uniform float edgeTrimInv;
++    uniform half3 lumaW;
++    uniform half lumaB;
++    // Output value per step (DisplaySettings::einkLevelMap): 0 for level 0, 250/255 for level 15
++    // (0.00% dots in Y1), (16 * level + 2) / 255 for levels 1..14 (0/256 L-corner shifts in Y4).
++    // pv0 = steps 0-3, ..., pv3 = 12-15.
++    uniform half4 pv0;
++    uniform half4 pv1;
++    uniform half4 pv2;
++    uniform half4 pv3;
++    half luma(float2 p) {
++        return dot(img.eval(p).rgb, lumaW) + lumaB;
++    }
++    half4 main(float2 xy) {
++        half l = luma(xy);
++        half t = saturate((l - 0.04) * invSpan);
++        // Pure black and white (~85% of a page, including EinkPalette.PAPER 0xFEFEFE) skip
++        // neighbor reads, noise fetch, pow, and LUT lookup entirely.
++        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
++        if (t >= 1.0 && (cdrop <= 0.0 || l >= contourHi)) return half4(pv3.w, pv3.w, pv3.w, 1.0);
++        half edge = 0.0;
++        half nmax = l;
++        half nmin = l;
++        bool wantContour = cdrop > 0.0 && l > contourLo && l < contourHi;
++        bool wantEdge = edgeNoDither > 0.5 || edgeTrim > 0.0;
++        if (wantContour || wantEdge) {
++            half n0 = luma(xy + float2(1.0, 0.0));
++            half n1 = luma(xy - float2(1.0, 0.0));
++            half n2 = luma(xy + float2(0.0, 1.0));
++            half n3 = luma(xy - float2(0.0, 1.0));
++            nmax = max(max(n0, n1), max(n2, n3));
++            nmin = min(min(n0, n1), min(n2, n3));
++            if (wantEdge) {
++                half lo = min(nmin, l);
++                half hi = max(nmax, l);
++                half spread = hi - lo;
++                if (spread > 0.30) {
++                    half s = smoothstep(0.30, 0.55, spread);
++                    // Only interior edge pixels (strictly between dark stroke lo and light bg hi)
++                    // are anti-aliased fringes; flat backgrounds (e.g. #EFEAE2 next to text) have
++                    // hi == l (or lo == l) and keep their normal tone and dither.
++                    if (edgeTrim > 0.0 && l > lo && l < hi) {
++                        half u = (l - lo) / spread;
++                        half uTrim = saturate((u - edgeTrim) * edgeTrimInv);
++                        half lClean = mix(l, lo + uTrim * spread, s);
++                        t = saturate((lClean - 0.04) * invSpan);
++                        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
++                        if (t >= 1.0 && !wantContour) return half4(pv3.w, pv3.w, pv3.w, 1.0);
++                    }
++                    if (edgeNoDither > 0.5 && l > lo + 0.005 && l < hi - 0.005) {
++                        edge = s;
++                    }
++                }
++            }
++        }
++        if (t > 0.0 && t < 1.0) t = pow(t, gamma16);
++        if (wantContour) {
++            half diff = nmax - l;
++            // 1-px contour on flat-to-flat light steps (bubbles, cards, doodles, keys);
++            // (l - nmin) < diff * 0.5 keeps it off smooth photo gradients and AA text fringes.
++            if (diff >= c0 && diff < cmax && nmax >= clight && (l - nmin) < diff * 0.5) {
++                t = min(t, max(0.25, t - cdrop));
++            }
++        }
++        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
++        if (t >= 1.0) return half4(pv3.w, pv3.w, pv3.w, 1.0);
++        half th = edge >= 1.0 ? 0.5 : mix((noise.eval(xy).r * 255.0 + 0.5) / 256.0, 0.5, edge);
++        half q = clamp(floor(t * 15.0 + th), 0.0, 15.0);
++        half4 row;
++        half base;
++        if (q < 8.0) {
++            if (q < 4.0) { row = pv0; base = 0.0; } else { row = pv1; base = 4.0; }
++        } else {
++            if (q < 12.0) { row = pv2; base = 8.0; } else { row = pv3; base = 12.0; }
++        }
++        half v = dot(row, step(abs(half4(0.0, 1.0, 2.0, 3.0) + base - q), half4(0.5)));
++        return half4(v, v, v, 1.0);
++    }
++)";
++
++} // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index b25f17e..16ffb9d 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -75,6 +75,7 @@
+ #include "Cache.h"
+ #include "ColorSpaces.h"
+ #include "EinkBlueNoise.h"
++#include "EinkShaders.h"
+ #include "ShaderCache.h"
+ #include "compat/SkiaGpuContext.h"
+ #include "filters/BlurFilter.h"
+@@ -783,270 +784,10 @@ private:
+     AutoBackendTexture::CleanupManager& mMgr;
+ };
+ 
+-// E-ink render pass, see DisplaySettings::einkRender. One pass over the composed frame; its
+-// output is exactly what the panel shows (pure black/white, or 16 levels in einkMode 2).
+-// Split into three specialized SkRuntimeEffects (full NORMAL/IME, cheap FAST scroll, 16-level HD)
+-// so Mali-G68 doesn't carry the full pass's register footprint while scrolling.
+-// Prototype and scores: scripts/eink-bench (variants.py render_v3).
+-static const char* const kEinkRenderSkSL = R"(
+-    uniform shader img;
+-    uniform shader noise;
+-    uniform float r;
+-    uniform float t1;
+-    uniform float t2;
+-    uniform float g0;
+-    uniform float g1;
+-    uniform float m0;
+-    uniform float m1;
+-    uniform float ms;
+-    uniform float ms06;
+-    uniform float flatThresh;
+-    uniform float c0;
+-    uniform float cmax;
+-    uniform float clight;
+-    uniform float csolid;
+-    uniform float bleach;
+-    uniform float bleach1;
+-    uniform float crush;
+-    uniform float crush06;
+-    uniform float gamma;
+-    uniform float strength;
+-    uniform float mtone;
+-    uniform float knock;
+-    uniform half3 lumaW;
+-    uniform half lumaB;
+-    half luma(float2 p) {
+-        return dot(img.eval(p).rgb, lumaW) + lumaB;
+-    }
+-    half onSide(half t, half lo, half hi, half e) {
+-        return (t - lo <= e || hi - t <= e) ? 1.0 : 0.0;
+-    }
+-    half other(half t, half mid, bool dark) {
+-        return dark ? (t > mid ? 1.0 : 0.0) : (t < mid ? 1.0 : 0.0);
+-    }
+-    half tone(half y) {
+-        half t = saturate((y - 0.04) / 0.92);
+-        if (bleach < 1.0) {
+-            t = mix(t, 1.0, smoothstep(bleach, bleach1, y));
+-        }
+-        if (crush > 0.0) {
+-            t *= smoothstep(crush06, crush, y);
+-        }
+-        return t <= 0.0 ? 0.0 : t >= 1.0 ? 1.0 : pow(t, gamma);
+-    }
+-    half4 main(float2 xy) {
+-        half l = luma(xy);
+-        half a0 = luma(xy + r * float2(1.0, 0.0));
+-        half a1 = luma(xy + r * float2(0.5, 0.866));
+-        half a2 = luma(xy + r * float2(-0.5, 0.866));
+-        half a3 = luma(xy + r * float2(-1.0, 0.0));
+-        half a4 = luma(xy + r * float2(-0.5, -0.866));
+-        half a5 = luma(xy + r * float2(0.5, -0.866));
+-        half b0 = luma(xy + r * float2(1.732, 1.0));
+-        half b1 = luma(xy + r * float2(0.0, 2.0));
+-        half b2 = luma(xy + r * float2(-1.732, 1.0));
+-        half b3 = luma(xy + r * float2(-1.732, -1.0));
+-        half b4 = luma(xy + r * float2(0.0, -2.0));
+-        half b5 = luma(xy + r * float2(1.732, -1.0));
+-        half lo = min(min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), min(b0, b1))), min(min(min(b2, b3), min(b4, b5)), l));
+-        half hi = max(max(max(max(a0, a1), max(a2, a3)), max(max(a4, a5), max(b0, b1))), max(max(max(b2, b3), max(b4, b5)), l));
+-        half spread = hi - lo;
+-        half y = l;
+-        bool line = false;
+-        bool knocked = false;
+-        // A flat pixel (most of a page) has no edge to snap (spread > t1), no stroke to push
+-        // (spread > ms * 0.6) and no contour or knockout (spread >= c0, >= ms): it is only
+-        // toned, with the same result as the full test.
+-        if (spread >= flatThresh) {
+-            half mid = 0.5 * (lo + hi);
+-            half e = 0.25 * spread;
+-            half n = 1.0 + onSide(a0, lo, hi, e) + onSide(a1, lo, hi, e) + onSide(a2, lo, hi, e) +
+-                       onSide(a3, lo, hi, e) + onSide(a4, lo, hi, e) + onSide(a5, lo, hi, e) +
+-                       onSide(b0, lo, hi, e) + onSide(b1, lo, hi, e) + onSide(b2, lo, hi, e) +
+-                       onSide(b3, lo, hi, e) + onSide(b4, lo, hi, e) + onSide(b5, lo, hi, e);
+-            half gate = g1 > 0.0 ? smoothstep(g0, g1, n / 13.0) : 1.0;
+-            bool dark = l < mid;
+-            // anti-aliased edges to the nearer local extreme
+-            half s = smoothstep(t1, t2, spread) * gate * strength;
+-            y = mix(l, dark ? lo : hi, s);
+-            // thin strokes (mostly surrounded by the other side) to pure black or white;
+-            // skip the 6 outer-ring fetches on flat/photo pixels where push is guaranteed 0
+-            half push = 0.0;
+-            if (spread > ms06 && gate > 0.0 && !(dark && lo > mtone)) {
+-                half k0 = luma(xy + r * float2(2.598, 1.5));
+-                half k1 = luma(xy + r * float2(0.0, 3.0));
+-                half k2 = luma(xy + r * float2(-2.598, 1.5));
+-                half k3 = luma(xy + r * float2(-2.598, -1.5));
+-                half k4 = luma(xy + r * float2(0.0, -3.0));
+-                half k5 = luma(xy + r * float2(2.598, -1.5));
+-                half o = other(a0, mid, dark) + other(a1, mid, dark) + other(a2, mid, dark) +
+-                           other(a3, mid, dark) + other(a4, mid, dark) + other(a5, mid, dark) +
+-                           other(b0, mid, dark) + other(b1, mid, dark) + other(b2, mid, dark) +
+-                           other(b3, mid, dark) + other(b4, mid, dark) + other(b5, mid, dark) +
+-                           other(k0, mid, dark) + other(k1, mid, dark) + other(k2, mid, dark) +
+-                           other(k3, mid, dark) + other(k4, mid, dark) + other(k5, mid, dark);
+-                push = smoothstep(m0, m1, o / 18.0) * smoothstep(ms06, ms, spread) * gate *
+-                        strength;
+-                y = mix(y, dark ? 0.0 : 1.0, push);
+-            }
+-            if (dark) {
+-                bool wantContour = spread >= c0 && spread < cmax && hi >= clight;
+-                // gate > 0.5 keeps knockout off high-contrast edges inside photos
+-                bool wantKnock = knock > 0.5 && push < 0.5 && spread >= ms && gate > 0.5;
+-                if (wantContour || wantKnock) {
+-                    half n4 = max(max(luma(xy + float2(1.0, 0.0)), luma(xy - float2(1.0, 0.0))),
+-                                  max(luma(xy + float2(0.0, 1.0)), luma(xy - float2(0.0, 1.0))));
+-                    if (n4 >= mid) {
+-                        // low-contrast steps between light flat tones: a 1-px line on the darker
+-                        // side (dotted below csolid)
+-                        if (wantContour) {
+-                            float2 ip = floor(xy);
+-                            line = spread >= csolid || mod(ip.x + ip.y, 2.0) < 0.5;
+-                        }
+-                        // a dithered fill pixel touching a light label: clear 1-px margin
+-                        knocked = wantKnock;
+-                    }
+-                }
+-            }
+-        }
+-        half t = line ? 0.0 : tone(y);
+-        if (knocked && t > 0.0 && t < 1.0) {
+-            t = 1.0;
+-        }
+-        // Black and white need no threshold (it lies strictly inside (0, 1)).
+-        if (t <= 0.0) return half4(0.0, 0.0, 0.0, 1.0);
+-        if (t >= 1.0) return half4(1.0);
+-        // the map holds round(rank / 16) as 0..255: thresholds strictly inside (0, 1)
+-        half th = (noise.eval(xy).r * 255.0 + 0.5) / 256.0;
+-        half v = t > th ? 1.0 : 0.0;
+-        return half4(v, v, v, 1.0);
+-    }
+-)";
+-
+-static const char* const kEinkRenderFastSkSL = R"(
+-    uniform shader img;
+-    uniform shader noise;
+-    uniform float bleach;
+-    uniform float bleach1;
+-    uniform float crush;
+-    uniform float crush06;
+-    uniform float gamma;
+-    uniform half3 lumaW;
+-    uniform half lumaB;
+-    half4 main(float2 xy) {
+-        half y = dot(img.eval(xy).rgb, lumaW) + lumaB;
+-        half t = saturate((y - 0.04) / 0.92);
+-        if (bleach < 1.0) {
+-            t = mix(t, 1.0, smoothstep(bleach, bleach1, y));
+-        }
+-        if (crush > 0.0) {
+-            t *= smoothstep(crush06, crush, y);
+-        }
+-        if (t <= 0.0) return half4(0.0, 0.0, 0.0, 1.0);
+-        if (t >= 1.0) return half4(1.0);
+-        t = pow(t, gamma);
+-        half th = (noise.eval(xy).r * 255.0 + 0.5) / 256.0;
+-        half v = t > th ? 1.0 : 0.0;
+-        return half4(v, v, v, 1.0);
+-    }
+-)";
+-
+-static const char* const kEinkRenderHdSkSL = R"(
+-    uniform shader img;
+-    uniform shader noise;
+-    uniform float gamma16;
+-    uniform float invSpan;
+-    uniform float c0;
+-    uniform float cmax;
+-    uniform float clight;
+-    uniform float cdrop;
+-    uniform float contourLo;
+-    uniform float contourHi;
+-    uniform float edgeNoDither;
+-    uniform float edgeTrim;
+-    uniform float edgeTrimInv;
+-    uniform half3 lumaW;
+-    uniform half lumaB;
+-    // Output value per step (DisplaySettings::einkLevelMap): 0 for level 0, 250/255 for level 15
+-    // (0.00% dots in Y1), (16 * level + 2) / 255 for levels 1..14 (0/256 L-corner shifts in Y4).
+-    // pv0 = steps 0-3, ..., pv3 = 12-15.
+-    uniform half4 pv0;
+-    uniform half4 pv1;
+-    uniform half4 pv2;
+-    uniform half4 pv3;
+-    half luma(float2 p) {
+-        return dot(img.eval(p).rgb, lumaW) + lumaB;
+-    }
+-    half4 main(float2 xy) {
+-        half l = luma(xy);
+-        half t = saturate((l - 0.04) * invSpan);
+-        // Pure black and white (~85% of a page, including EinkPalette.PAPER 0xFEFEFE) skip
+-        // neighbor reads, noise fetch, pow, and LUT lookup entirely.
+-        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+-        if (t >= 1.0 && (cdrop <= 0.0 || l >= contourHi)) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+-        half edge = 0.0;
+-        half nmax = l;
+-        half nmin = l;
+-        bool wantContour = cdrop > 0.0 && l > contourLo && l < contourHi;
+-        bool wantEdge = edgeNoDither > 0.5 || edgeTrim > 0.0;
+-        if (wantContour || wantEdge) {
+-            half n0 = luma(xy + float2(1.0, 0.0));
+-            half n1 = luma(xy - float2(1.0, 0.0));
+-            half n2 = luma(xy + float2(0.0, 1.0));
+-            half n3 = luma(xy - float2(0.0, 1.0));
+-            nmax = max(max(n0, n1), max(n2, n3));
+-            nmin = min(min(n0, n1), min(n2, n3));
+-            if (wantEdge) {
+-                half lo = min(nmin, l);
+-                half hi = max(nmax, l);
+-                half spread = hi - lo;
+-                if (spread > 0.30) {
+-                    half s = smoothstep(0.30, 0.55, spread);
+-                    // Only interior edge pixels (strictly between dark stroke lo and light bg hi)
+-                    // are anti-aliased fringes; flat backgrounds (e.g. #EFEAE2 next to text) have
+-                    // hi == l (or lo == l) and keep their normal tone and dither.
+-                    if (edgeTrim > 0.0 && l > lo && l < hi) {
+-                        half u = (l - lo) / spread;
+-                        half uTrim = saturate((u - edgeTrim) * edgeTrimInv);
+-                        half lClean = mix(l, lo + uTrim * spread, s);
+-                        t = saturate((lClean - 0.04) * invSpan);
+-                        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+-                        if (t >= 1.0 && !wantContour) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+-                    }
+-                    if (edgeNoDither > 0.5 && l > lo + 0.005 && l < hi - 0.005) {
+-                        edge = s;
+-                    }
+-                }
+-            }
+-        }
+-        if (t > 0.0 && t < 1.0) t = pow(t, gamma16);
+-        if (wantContour) {
+-            half diff = nmax - l;
+-            // 1-px contour on flat-to-flat light steps (bubbles, cards, doodles, keys);
+-            // (l - nmin) < diff * 0.5 keeps it off smooth photo gradients and AA text fringes.
+-            if (diff >= c0 && diff < cmax && nmax >= clight && (l - nmin) < diff * 0.5) {
+-                t = min(t, max(0.25, t - cdrop));
+-            }
+-        }
+-        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+-        if (t >= 1.0) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+-        half th = edge >= 1.0 ? 0.5 : mix((noise.eval(xy).r * 255.0 + 0.5) / 256.0, 0.5, edge);
+-        half q = clamp(floor(t * 15.0 + th), 0.0, 15.0);
+-        half4 row;
+-        half base;
+-        if (q < 8.0) {
+-            if (q < 4.0) { row = pv0; base = 0.0; } else { row = pv1; base = 4.0; }
+-        } else {
+-            if (q < 12.0) { row = pv2; base = 8.0; } else { row = pv3; base = 12.0; }
+-        }
+-        half v = dot(row, step(abs(half4(0.0, 1.0, 2.0, 3.0) + base - q), half4(0.5)));
+-        return half4(v, v, v, 1.0);
+-    }
+-)";
+-
+ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+                                       const sk_sp<SkImage>& frame, SkCanvas* canvas) {
+     SFTRACE_CALL();
++    const EinkSettings& e = display.eink;
+     static const sk_sp<SkRuntimeEffect> sEffectFull = [] {
+         auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(kEinkRenderSkSL));
+         if (!effect) ALOGE("e-ink render shader: %s", error.c_str());
+@@ -1072,35 +813,35 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+         return img->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
+                                   SkSamplingOptions(SkFilterMode::kNearest));
+     }();
+-    const sk_sp<SkRuntimeEffect>& effect = display.einkMode >= 2 ? sEffectHd
+-            : display.einkMode == 1                              ? sEffectFast
+-                                                                 : sEffectFull;
++    const sk_sp<SkRuntimeEffect>& effect = e.mode >= 2 ? sEffectHd
++            : e.mode == 1                              ? sEffectFast
++                                                       : sEffectFull;
+     if (!effect || !sNoiseShader || !frame) return false;
+     SkRuntimeShaderBuilder builder(effect);
+     builder.child("img") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                              SkSamplingOptions(SkFilterMode::kNearest));
+     builder.child("noise") = sNoiseShader;
+-    const float sgn = display.einkInvert ? -1.f : 1.f;
++    const float sgn = e.invert ? -1.f : 1.f;
+     builder.uniform("lumaW") = SkV3{sgn * 0.299f, sgn * 0.587f, sgn * 0.114f};
+-    builder.uniform("lumaB") = display.einkInvert ? 1.f : 0.f;
+-    if (display.einkMode >= 2) {
+-        const float white16 = std::max(0.5f, std::min(1.f, display.einkWhite16));
+-        builder.uniform("gamma16") = std::max(display.einkGamma16, 0.1f);
++    builder.uniform("lumaB") = e.invert ? 1.f : 0.f;
++    if (e.mode >= 2) {
++        const float white16 = std::max(0.5f, std::min(1.f, e.white16));
++        builder.uniform("gamma16") = std::max(e.gamma16, 0.1f);
+         builder.uniform("invSpan") = 1.f / std::max(white16 - 0.04f, 0.1f);
+-        builder.uniform("c0") = display.einkContour0;
+-        builder.uniform("cmax") = display.einkContourMax;
+-        builder.uniform("clight") = display.einkContourLight;
++        builder.uniform("c0") = e.contour0;
++        builder.uniform("cmax") = e.contourMax;
++        builder.uniform("clight") = e.contourLight;
+         builder.uniform("cdrop") =
+-                std::max(0.f, std::min(1.f, display.einkContour16));
+-        builder.uniform("contourLo") = display.einkContourLight - display.einkContourMax - 0.004f;
+-        builder.uniform("contourHi") = 1.004f - display.einkContour0;
+-        const float edgeTrim = std::max(0.f, std::min(0.45f, display.einkEdgeTrim));
+-        builder.uniform("edgeNoDither") = display.einkEdgeNoDither ? 1.f : 0.f;
++                std::max(0.f, std::min(1.f, e.contour16));
++        builder.uniform("contourLo") = e.contourLight - e.contourMax - 0.004f;
++        builder.uniform("contourHi") = 1.004f - e.contour0;
++        const float edgeTrim = std::max(0.f, std::min(0.45f, e.edgeTrim));
++        builder.uniform("edgeNoDither") = e.edgeNoDither ? 1.f : 0.f;
+         builder.uniform("edgeTrim") = edgeTrim;
+         builder.uniform("edgeTrimInv") = 1.f / std::max(1.f - 2.f * edgeTrim, 0.01f);
+         float pv[16];
+         for (int k = 0; k < 16; k++) {
+-            const uint32_t level = static_cast<uint32_t>((display.einkLevelMap >> (4 * k)) & 0xFu);
++            const uint32_t level = static_cast<uint32_t>((e.levelMap >> (4 * k)) & 0xFu);
+             pv[k] = (level == 0u        ? 0.f
+                              : level == 15u ? 250.f
+                                             : static_cast<float>(level * 16u + 2u)) /
+@@ -1110,40 +851,40 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+         builder.uniform("pv1") = SkV4{pv[4], pv[5], pv[6], pv[7]};
+         builder.uniform("pv2") = SkV4{pv[8], pv[9], pv[10], pv[11]};
+         builder.uniform("pv3") = SkV4{pv[12], pv[13], pv[14], pv[15]};
+-    } else if (display.einkMode == 1) {
+-        builder.uniform("bleach") = display.einkBleach;
+-        builder.uniform("bleach1") = display.einkBleach + 0.10f;
+-        builder.uniform("crush") = display.einkCrush;
+-        builder.uniform("crush06") = display.einkCrush * 0.6f;
+-        builder.uniform("gamma") = std::max(display.einkGamma, 0.1f);
++    } else if (e.mode == 1) {
++        builder.uniform("bleach") = e.bleach;
++        builder.uniform("bleach1") = e.bleach + 0.10f;
++        builder.uniform("crush") = e.crush;
++        builder.uniform("crush06") = e.crush * 0.6f;
++        builder.uniform("gamma") = std::max(e.gamma, 0.1f);
+     } else {
+-        const float ms = std::max(display.einkMinSpread, 0.001f);
++        const float ms = std::max(e.minSpread, 0.001f);
+         const float ms06 = ms * 0.6f;
+-        builder.uniform("r") = display.einkEnhanceRadius;
+-        builder.uniform("t1") = display.einkEnhanceT1;
+-        builder.uniform("t2") = std::max(display.einkEnhanceT2, display.einkEnhanceT1 + 0.001f);
+-        builder.uniform("g0") = display.einkGate0;
+-        builder.uniform("g1") = display.einkGate1 > 0.f
+-                ? std::max(display.einkGate1, display.einkGate0 + 0.001f)
++        builder.uniform("r") = e.radius;
++        builder.uniform("t1") = e.t1;
++        builder.uniform("t2") = std::max(e.t2, e.t1 + 0.001f);
++        builder.uniform("g0") = e.gate0;
++        builder.uniform("g1") = e.gate1 > 0.f
++                ? std::max(e.gate1, e.gate0 + 0.001f)
+                 : 0.f;
+-        builder.uniform("m0") = display.einkMinority0;
+-        builder.uniform("m1") = std::max(display.einkMinority1, display.einkMinority0 + 0.001f);
++        builder.uniform("m0") = e.minority0;
++        builder.uniform("m1") = std::max(e.minority1, e.minority0 + 0.001f);
+         builder.uniform("ms") = ms;
+         builder.uniform("ms06") = ms06;
+         builder.uniform("flatThresh") =
+-                std::min(std::min(display.einkEnhanceT1, display.einkContour0), ms06);
+-        builder.uniform("c0") = display.einkContour0;
+-        builder.uniform("cmax") = display.einkContourMax;
+-        builder.uniform("clight") = display.einkContourLight;
+-        builder.uniform("csolid") = display.einkContourSolid;
+-        builder.uniform("bleach") = display.einkBleach;
+-        builder.uniform("bleach1") = display.einkBleach + 0.10f;
+-        builder.uniform("crush") = display.einkCrush;
+-        builder.uniform("crush06") = display.einkCrush * 0.6f;
+-        builder.uniform("gamma") = std::max(display.einkGamma, 0.1f);
+-        builder.uniform("strength") = std::min(display.einkEnhanceStrength, 1.f);
+-        builder.uniform("mtone") = display.einkMinTone;
+-        builder.uniform("knock") = display.einkKnock ? 1.f : 0.f;
++                std::min(std::min(e.t1, e.contour0), ms06);
++        builder.uniform("c0") = e.contour0;
++        builder.uniform("cmax") = e.contourMax;
++        builder.uniform("clight") = e.contourLight;
++        builder.uniform("csolid") = e.contourSolid;
++        builder.uniform("bleach") = e.bleach;
++        builder.uniform("bleach1") = e.bleach + 0.10f;
++        builder.uniform("crush") = e.crush;
++        builder.uniform("crush06") = e.crush * 0.6f;
++        builder.uniform("gamma") = std::max(e.gamma, 0.1f);
++        builder.uniform("strength") = std::min(e.strength, 1.f);
++        builder.uniform("mtone") = e.minTone;
++        builder.uniform("knock") = e.knock ? 1.f : 0.f;
+     }
+     SkPaint paint;
+     paint.setShader(builder.makeShader());
+@@ -1246,7 +987,7 @@ void SkiaRenderEngine::drawLayersInternal(
+     // reads it as it is; a snapshot of the client target itself costs a full-frame copy every
+     // frame, since Skia copies a surface before drawing into it while an image of it is alive.
+     // With a blur composition layer the frame ends on the client target: snapshot there.
+-    if (display.einkPass() && display.einkOffscreen && blurCompositionLayer == nullptr) {
++    if (display.eink.pass() && display.eink.offscreen && blurCompositionLayer == nullptr) {
+         sk_sp<SkSurface> offscreen = dstSurface->makeSurface(dstSurface->imageInfo());
+         if (offscreen) {
+             activeSurface = std::move(offscreen);
+@@ -1742,7 +1483,7 @@ void SkiaRenderEngine::drawLayersInternal(
+ 
+     surfaceAutoSaveRestore.restore();
+ 
+-    if (display.einkPass()) {
++    if (display.eink.pass()) {
+         const bool offscreen = activeSurface != dstSurface;
+         if (offscreen && CC_UNLIKELY(mCapture->isCaptureRunning())) {
+             uint64_t id = mCapture->endOffscreenCapture(&offscreenCaptureState);
+@@ -1758,12 +1499,12 @@ void SkiaRenderEngine::drawLayersInternal(
+             paint.setBlendMode(SkBlendMode::kSrc);
+             dstCanvas->drawImage(frame, 0, 0, SkSamplingOptions(), &paint);
+         }
+-        if (display.einkTrack != 0) {
+-            mEinkPageTracker.track(display.einkTrack, frame, dstSurface.get());
++        if (display.eink.track != 0) {
++            mEinkPageTracker.track(display.eink.track, frame, dstSurface.get());
+         }
+         activeSurface = dstSurface;
+-    } else if (display.einkTrack != 0) {
+-        mEinkPageTracker.track(display.einkTrack, nullptr, nullptr); // nothing composed to keep
++    } else if (display.eink.track != 0) {
++        mEinkPageTracker.track(display.eink.track, nullptr, nullptr); // nothing composed to keep
+     }
+ 
+     mCapture->endCapture();
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 7d6558d..14f9fee 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -222,7 +222,7 @@ private:
+     // Mutex guarding rendering operations, so that internal state related to
+     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.
+     mutable std::mutex mRenderingMutex;
+-    // E-ink page tracking (DisplaySettings::einkTrack).
++    // E-ink page tracking (EinkSettings::track).
+     EinkPageTracker mEinkPageTracker GUARDED_BY(mRenderingMutex);
+ 
+     // Same as mContext, but for protected content (eg. DRM)
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index edb0e95..b12cfdb 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -145,14 +145,15 @@ protected:
+     bool getSkipColorTransform() const override;
+     compositionengine::Output::FrameFences presentFrame() override;
+     void executeCommands() override {}
+-    // E-ink (Bigme HiBreak Pro): fills in the enhancement settings from the properties.
++    // E-ink (Bigme HiBreak Pro): fills in the render pass (DisplaySettings::eink) from the
++    // properties.
+     static void applyEinkEnhance(renderengine::DisplaySettings&, bool trackKernelDither = false,
+                                int32_t* outDamagePad = nullptr);
+ public:
+     // E-ink: the input method is on screen (EinkMotion, for debug.sf.eink.fast_full).
+     static void setEinkImeVisible(bool visible);
+     // E-ink: the panel's page tracking for the next composition (EinkMotion), its
+-    // renderengine::DisplaySettings::einkTrack: 0 = none, 1 = keep, 2 = measure, 3 = forget.
++    // renderengine::EinkSettings::track: 0 = none, 1 = keep, 2 = measure, 3 = forget.
+     static void setEinkPageTracking(int32_t track);
+ protected:
+     mutable int32_t mLastEinkDamagePad = 0;
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 9c9376d..242ec39 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1473,7 +1473,7 @@ std::optional<base::unique_fd> Output::composeSurfaces(
+             SFTRACE_NAME("ClientCompositionCacheHit");
+             outputCompositionState.reusedClientComposition = true;
+             // E-ink page tracking: this picture was composed before, not necessarily last.
+-            if (clientCompositionDisplay.einkTrack != 0) renderengine::EinkTrack::invalidate();
++            if (clientCompositionDisplay.eink.track != 0) renderengine::EinkTrack::invalidate();
+             setExpensiveRenderingExpected(false);
+             // b/239944175 pass the fence associated with the buffer.
+             return base::unique_fd(std::move(fd));
+@@ -1516,7 +1516,7 @@ std::optional<base::unique_fd> Output::composeSurfaces(
+         // If rendering was not successful, remove the request from the cache.
+         mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
+     }
+-    if (clientCompositionDisplay.einkTrack != 0 && fenceStatus(fenceResult) != NO_ERROR) {
++    if (clientCompositionDisplay.eink.track != 0 && fenceStatus(fenceResult) != NO_ERROR) {
+         renderengine::EinkTrack::invalidate(); // the tracker kept a picture that was not shown
+     }
+     const auto fence = std::move(fenceResult).value_or(Fence::NO_FENCE);
+@@ -1552,49 +1552,10 @@ std::optional<base::unique_fd> Output::composeSurfaces(
+ 
+ namespace {
+ 
+-// E-ink render pass settings (renderengine::DisplaySettings::einkEnhanceStrength), from
+-// properties so they can be tuned on the device: debug.sf.eink_enhance (strength in percent,
+-// 0 = off) and debug.sf.eink_enhance.{radius_x10,t1_x1000,t2_x1000,gate0_x1000,gate1_x1000}.
+-struct EinkEnhance {
+-    float strength = 0.f;
+-    float radius = 3.5f;
+-    float t1 = 0.04f;
+-    float t2 = 0.12f;
+-    float gate0 = 0.55f;
+-    float gate1 = 0.80f;
+-    // The render pass (debug.sf.eink_render: 3 = on, the default; below 3 = no pass).
+-    // See renderengine::DisplaySettings::einkRender.
+-    int32_t render = 0;
+-    int32_t mode = 0;
+-    float minority0 = 0.50f;
+-    float minority1 = 0.65f;
+-    float minSpread = 0.25f;
+-    float contour0 = 0.03f;
+-    float contourMax = 0.32f;
+-    float contourLight = 0.75f;
+-    float contourSolid = 0.10f;
+-    float bleach = 0.76f;
+-    float crush = 0.36f;
+-    float gamma = 1.25f;
+-    float gamma16 = 1.25f;
+-    // Panel level for each of the 16 steps of the 16-level version, 4 bits each (step k in
+-    // bits 4k..4k+3); identity except for greys in FAST.
+-    uint64_t levelMap = 0xFEDCBA9876543210ull;
+-    float white16 = 0.995f;
+-    float contour16 = 0.30f;
+-    bool edgeNoDither = true;
+-    float edgeTrim = 0.08f;
+-    float minTone = 1.f;
+-    bool knock = true;
+-    bool invert = false;
+-    // Client-target damage padded by the pass's reach (debug.sf.eink.damage_pad, default on).
+-    bool damagePad = true;
+-    // RenderEngine composes into an offscreen surface for the pass (debug.sf.eink.offscreen).
+-    bool offscreen = true;
+-    uint32_t effectiveMode = 0;
+-    bool commitDisabled = false;
+-    bool kernelDither = true;
+-};
++// E-ink render pass settings (renderengine::EinkSettings), from properties so they can be tuned on
++// the device: debug.sf.eink_enhance (strength in percent, 0 = no pass), debug.sf.eink_render (3 =
++// the pass, the default; below 3 = none) and the debug.sf.eink_enhance.* / debug.sf.eink.*
++// tunables below.
+ 
+ float einkProp(const char* name, uint32_t def, float scale) {
+     return base::GetUintProperty<uint32_t>(name, def) / scale;
+@@ -1617,80 +1578,77 @@ uint64_t einkLevelMap(const char* name) {
+     return map;
+ }
+ 
+-// The properties behind EinkEnhance that change only when someone tunes them (or HiBreakParts
+-// picks a new temperature band or per-app inversion): read again only then, not on every write of
+-// the mode, the one-shot or a panel hold (EinkPropertyWatch).
++constexpr uint64_t kEinkIdentityLevels = 0xFEDCBA9876543210ull;
++
++// The properties behind the pass that change only when someone tunes them (or HiBreakParts picks a
++// new temperature band): read again only then, not on every write of the mode, the one-shot or a
++// panel hold (EinkPropertyWatch).
+ struct EinkTunables {
+-    uint32_t enhancePct = 0;
+-    float radius = 3.5f;
+-    float t1 = 0.04f;
+-    float t2 = 0.12f;
+-    float gate0 = 0.55f;
+-    float gate1 = 0.80f;
+-    int32_t render = 3;
++    // The pass as the properties set it. Per frame, getEinkSettings() picks the mode, and for
++    // greys in FAST the tone curve and level map below; invert and track come from elsewhere.
++    renderengine::EinkSettings pass;
++    // Client-target damage padded by the pass's reach (debug.sf.eink.damage_pad).
+     bool damagePad = true;
+-    bool offscreen = true;
++    // The kernel dithers (debug.sf.eink_kernel_dither; init.hibreakpro.eink.rc follows it).
+     bool kernelDither = true;
+     uint32_t fastFull = 2;
+     uint32_t fastGreys = 0;
+-    float minority0 = 0.50f;
+-    float minority1 = 0.65f;
+-    float minSpread = 0.25f;
+-    float contour0 = 0.03f;
+-    float contourMax = 0.32f;
+-    float contourLight = 0.75f;
+-    float contourSolid = 0.10f;
+-    float contour16 = 0.30f;
+-    float gamma = 2.0f;
+-    float gamma16 = 2.4f;
+-    float white16 = 0.995f;
+-    bool edgeNoDither = true;
+-    float edgeTrim = 0.08f;
+     float gammaFast = 1.35f;
+-    uint64_t levelMapFast = 0xFEDCBA9876543210ull;
+-    float minTone = 1.f;
+-    bool knock = true;
+-    float bleach = 0.76f;
+-    float crush = 0.36f;
++    uint64_t levelMapFast = kEinkIdentityLevels;
+ };
+ 
+ EinkTunables loadEinkTunables() {
+     EinkTunables t;
+-    t.enhancePct = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance", 0u);
+-    t.radius = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance.radius_x10", 35u) / 10.f;
+-    t.t1 = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance.t1_x1000", 40u) / 1000.f;
+-    t.t2 = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance.t2_x1000", 120u) / 1000.f;
+-    t.gate0 = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance.gate0_x1000", 550u) / 1000.f;
+-    t.gate1 = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance.gate1_x1000", 800u) / 1000.f;
+-    t.render = static_cast<int32_t>(base::GetUintProperty<uint32_t>("debug.sf.eink_render", 3u));
+-    t.damagePad = base::GetBoolProperty("debug.sf.eink.damage_pad", true);
+-    t.offscreen = base::GetBoolProperty("debug.sf.eink.offscreen", true);
+-    t.kernelDither = base::GetBoolProperty("debug.sf.eink_kernel_dither", true);
+-    t.fastFull = base::GetUintProperty<uint32_t>("debug.sf.eink.fast_full", 2u);
+-    t.fastGreys = base::GetUintProperty<uint32_t>(
+-            "debug.sf.eink.fast_greys",
+-            base::GetUintProperty<uint32_t>("vendor.xrz.hibreak_fast_greys", 0u));
+-    t.minority0 = einkProp("debug.sf.eink.minority0_x1000", 500u, 1000.f);
+-    t.minority1 = einkProp("debug.sf.eink.minority1_x1000", 650u, 1000.f);
+-    t.minSpread = einkProp("debug.sf.eink.minspread_x1000", 250u, 1000.f);
++    renderengine::EinkSettings& p = t.pass;
++    const uint32_t enhancePct = base::GetUintProperty<uint32_t>("debug.sf.eink_enhance", 0u);
++    const int32_t render =
++            static_cast<int32_t>(base::GetUintProperty<uint32_t>("debug.sf.eink_render", 3u));
++    // No pass at debug.sf.eink_enhance=0 (the bench's raw profiles), nor below
++    // debug.sf.eink_render=3 (the enhancement pass that was 2 is gone).
++    p.render = (render >= 3 && enhancePct > 0) ? render : 0;
++    p.strength = enhancePct / 100.f;
++    p.radius = einkProp("debug.sf.eink_enhance.radius_x10", 35u, 10.f);
++    p.t1 = einkProp("debug.sf.eink_enhance.t1_x1000", 40u, 1000.f);
++    p.t2 = einkProp("debug.sf.eink_enhance.t2_x1000", 120u, 1000.f);
++    p.gate0 = einkProp("debug.sf.eink_enhance.gate0_x1000", 550u, 1000.f);
++    p.gate1 = einkProp("debug.sf.eink_enhance.gate1_x1000", 800u, 1000.f);
++    p.offscreen = base::GetBoolProperty("debug.sf.eink.offscreen", true);
++    p.minority0 = einkProp("debug.sf.eink.minority0_x1000", 500u, 1000.f);
++    p.minority1 = einkProp("debug.sf.eink.minority1_x1000", 650u, 1000.f);
++    p.minSpread = einkProp("debug.sf.eink.minspread_x1000", 250u, 1000.f);
+     const bool contourOn = base::GetBoolProperty("debug.sf.eink.contour", true);
+-    t.contour0 = contourOn ? einkProp("debug.sf.eink.contour0_x1000", 30u, 1000.f) : 2.f;
+-    t.contourMax = einkProp("debug.sf.eink.contourmax_x1000", 320u, 1000.f);
+-    t.contourLight = einkProp("debug.sf.eink.contourlight_x1000", 750u, 1000.f);
+-    t.contourSolid = einkProp("debug.sf.eink.contoursolid_x1000", 100u, 1000.f);
+-    t.contour16 = (contourOn && base::GetBoolProperty("debug.sf.eink.contour16", true))
++    p.contour0 = contourOn ? einkProp("debug.sf.eink.contour0_x1000", 30u, 1000.f) : 2.f;
++    p.contourMax = einkProp("debug.sf.eink.contourmax_x1000", 320u, 1000.f);
++    p.contourLight = einkProp("debug.sf.eink.contourlight_x1000", 750u, 1000.f);
++    p.contourSolid = einkProp("debug.sf.eink.contoursolid_x1000", 100u, 1000.f);
++    p.contour16 = (contourOn && base::GetBoolProperty("debug.sf.eink.contour16", true))
+             ? std::max(0.f,
+                        std::min(1.f, einkProp("debug.sf.eink.contour16_drop_x1000", 300u, 1000.f)))
+             : 0.f;
+-    t.gamma = einkProp("debug.sf.eink.gamma_x100", 200u, 100.f);
+-    t.gamma16 = einkProp("debug.sf.eink.gamma16_x100", 240u, 100.f);
++    p.gamma = einkProp("debug.sf.eink.gamma_x100", 200u, 100.f);
++    p.gamma16 = einkProp("debug.sf.eink.gamma16_x100", 240u, 100.f);
+     // Upper white point of the 16-level pass: 0.995 clips PAPER (0xFEFEFE) cleanly to white
+     // while keeping light UI surfaces (#F5F5F5, #EFEAE2, #D9FDD3) distinct from white.
+-    t.white16 =
++    p.white16 =
+             std::max(0.5f, std::min(1.f, einkProp("debug.sf.eink.white16_x1000", 995u, 1000.f)));
+-    t.edgeNoDither = base::GetBoolProperty("debug.sf.eink.edge_nodither", true);
+-    t.edgeTrim =
++    p.edgeNoDither = base::GetBoolProperty("debug.sf.eink.edge_nodither", true);
++    p.edgeTrim =
+             std::max(0.f, std::min(0.45f, einkProp("debug.sf.eink.edge_trim_x1000", 80u, 1000.f)));
++    p.minTone = einkProp("debug.sf.eink.mintone_x1000", 1000u, 1000.f);
++    p.knock = base::GetBoolProperty("debug.sf.eink.knock", true);
++    // HiBreakParts' contrast for the 1-bit pass: light greys from `bleach` up become white
++    // (keeping an outline), greys below `crush` black; 255 / 0 turn them off.
++    p.bleach = std::max(128u, std::min(255u, base::GetUintProperty<uint32_t>(
++                                                     "vendor.xrz.hibreak_eink_bleach", 194u))) /
++            255.f;
++    p.crush = std::min(128u, base::GetUintProperty<uint32_t>("vendor.xrz.hibreak_eink_crush", 92u)) /
++            255.f;
++    t.damagePad = base::GetBoolProperty("debug.sf.eink.damage_pad", true);
++    t.kernelDither = base::GetBoolProperty("debug.sf.eink_kernel_dither", true);
++    t.fastFull = base::GetUintProperty<uint32_t>("debug.sf.eink.fast_full", 2u);
++    t.fastGreys = base::GetUintProperty<uint32_t>(
++            "debug.sf.eink.fast_greys",
++            base::GetUintProperty<uint32_t>("vendor.xrz.hibreak_fast_greys", 0u));
+     // Greys in FAST, measured per temperature band: HiBreakParts publishes the band's curve and
+     // map (vendor.xrz.hibreak_fast_gamma_x100 / _fast_levels) from the battery temperature, one
+     // of the two the kernel picks its waveform by. The debug properties override them for the
+@@ -1702,25 +1660,22 @@ EinkTunables loadEinkTunables() {
+     t.levelMapFast = einkLevelMap(base::GetProperty("debug.sf.eink.fast_levels", "").empty()
+                                           ? "vendor.xrz.hibreak_fast_levels"
+                                           : "debug.sf.eink.fast_levels");
+-    t.minTone = einkProp("debug.sf.eink.mintone_x1000", 1000u, 1000.f);
+-    t.knock = base::GetBoolProperty("debug.sf.eink.knock", true);
+-    // HiBreakParts' contrast for this pass: light greys from `bleach` up become white
+-    // (keeping an outline), greys below `crush` black; 255 / 0 turn them off.
+-    t.bleach = std::max(128u, std::min(255u, base::GetUintProperty<uint32_t>(
+-                                                     "vendor.xrz.hibreak_eink_bleach", 194u))) /
+-            255.f;
+-    t.crush = std::min(128u, base::GetUintProperty<uint32_t>("vendor.xrz.hibreak_eink_crush", 92u)) /
+-            255.f;
+     return t;
+ }
+ 
+ // The in-process keyboard state from EinkMotion (Output::setEinkImeVisible).
+ std::atomic<bool> sEinkImeVisible{false};
+ // The panel's page tracking for the next composition, from EinkMotion
+-// (Output::setEinkPageTracking, renderengine::DisplaySettings::einkTrack).
++// (Output::setEinkPageTracking, renderengine::EinkSettings::track).
+ std::atomic<int32_t> sEinkPageTracking{0};
+ 
+-EinkEnhance getEinkEnhance(bool trackKernelDither) {
++// The pass for this frame, and whether the client-target damage is padded by its reach.
++struct EinkFrame {
++    renderengine::EinkSettings settings;
++    bool damagePad = false;
++};
++
++EinkFrame getEinkSettings(bool trackKernelDither) {
+     static std::mutex sMutex;
+     // Written all the time (the mode and one-shot by SurfaceFlinger's EinkMotion and HiBreakParts,
+     // the holds, per-app inversion, vendor HWC's per-frame fps_limit and idle hwc_idle, and
+@@ -1776,24 +1731,13 @@ EinkEnhance getEinkEnhance(bool trackKernelDither) {
+     }
+     const EinkTunables& t = sTunables;
+     const uint32_t mode = sMode;
+-    const uint32_t forceMode = sForceMode;
+-    const bool commitDisabled = sCommitDisabled;
+-
+-    EinkEnhance c;
+-    c.radius = t.radius;
+-    c.t1 = t.t1;
+-    c.t2 = t.t2;
+-    c.gate0 = t.gate0;
+-    c.gate1 = t.gate1;
+-    c.render = t.render;
+-    c.damagePad = t.damagePad;
+-    c.offscreen = t.offscreen;
+-    const uint32_t effectiveMode = (forceMode != 0) ? forceMode : mode;
+-    c.effectiveMode = effectiveMode;
+-    c.commitDisabled = commitDisabled;
+-    c.kernelDither = t.kernelDither;
+-    if (c.render >= 3 && t.enhancePct > 0) {
+-        bool fastGreys = false;
++    const uint32_t effectiveMode = (sForceMode != 0) ? sForceMode : mode;
++
++    EinkFrame frame;
++    frame.damagePad = t.damagePad;
++    renderengine::EinkSettings& s = frame.settings;
++    s = t.pass;
++    if (s.pass()) {
+         // The panel's mode decides what the frame must become: NORMAL (DU, dithered by the
+         // kernel) gets the full pass; FAST and HYPER (A2, never dithered by the kernel: greys
+         // would become partial drives and grey residue) the cheap one; the grey modes
+@@ -1802,85 +1746,64 @@ EinkEnhance getEinkEnhance(bool trackKernelDither) {
+             case 0xb3: case 0x10: case 0x11: case 0xb7:
+             {
+                 // FAST is the scrolling mode and the typing mode (the whole time the keyboard
+-                // is up). Scrolling gets the cheap version (tone and dither only): with the
+-                // full pass a quarter of the panel frames of a drag got no new content.
+-                // Typing gets the full pass, so key outlines and solid text stay.
++                // is up). Without greys, scrolling gets the cheap version (tone and dither only:
++                // with the full pass a quarter of the panel frames of a drag got no new content)
++                // and typing the full pass, so key outlines and solid text stay.
+                 // debug.sf.eink.fast_full: 2 = by the keyboard (EinkMotion's
+                 // setEinkImeVisible), 1 = always full, 0 = always cheap.
+                 const bool ime = sEinkImeVisible.load(std::memory_order_relaxed);
+-                c.mode = (t.fastFull == 1 || (t.fastFull == 2 && ime)) ? 0 : 1;
++                s.mode = (t.fastFull == 1 || (t.fastFull == 2 && ime)) ? 0 : 1;
+                 // Greys in FAST: the 16-level version. A2 (0x11) is not dithered by the
+                 // kernel, its auto-clean table drives each pixel in proportion to the change
+                 // of its level and its cleanup passes then refine it: greys in 35 ms passes,
+                 // where HD takes 443 ms (scripts/eink-bench/greys.py). Tone curve
+                 // (debug.sf.eink.gamma_fast_x100) and level map (debug.sf.eink.fast_levels)
+                 // are measured on the panel. debug.sf.eink.fast_greys (default: HiBreakParts'
+-                // vendor.xrz.hibreak_fast_greys): 1 or 2 = greys always (including while the
+-                // keyboard is up: mode 2 keeps light tones and key outlines distinguishable),
+-                // 3 = greys except while the keyboard is up, 0 = off.
++                // vendor.xrz.hibreak_fast_greys, 1 from init.hibreakpro.eink.rc): 1 or 2 =
++                // greys always (including while the keyboard is up: light tones and key outlines
++                // stay distinguishable), 3 = greys except while the keyboard is up, 0 = off.
++                // With greys always on (the shipped setting) fast_full and the keyboard state
++                // don't matter.
+                 const uint32_t greys = t.fastGreys;
+                 // Only the whole-panel A2 path is undithered: partial A2 (0x10) and HYPER
+                 // (0xb7) get the kernel's 1-bit Atkinson.
+                 const bool a2 = effectiveMode == 0xb3 || effectiveMode == 0x11;
+-                if (a2 && (greys == 1 || greys == 2 || (greys == 3 && c.mode == 1))) {
+-                    c.mode = 2;
+-                    fastGreys = true;
++                if (a2 && (greys == 1 || greys == 2 || (greys == 3 && s.mode == 1))) {
++                    s.mode = 2;
++                    s.gamma16 = t.gammaFast;
++                    s.levelMap = t.levelMapFast;
+                 }
+                 break;
+             }
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4:
+-                c.mode = 2;
++                s.mode = 2;
+                 break;
+             default:
+-                c.mode = 0;
++                s.mode = 0;
+         }
+-        c.strength = t.enhancePct / 100.f;
+-        c.minority0 = t.minority0;
+-        c.minority1 = t.minority1;
+-        c.minSpread = t.minSpread;
+-        c.contour0 = t.contour0;
+-        c.contourMax = t.contourMax;
+-        c.contourLight = t.contourLight;
+-        c.contourSolid = t.contourSolid;
+-        c.contour16 = t.contour16;
+-        c.gamma = t.gamma;
+-        c.gamma16 = fastGreys ? t.gammaFast : t.gamma16;
+-        c.levelMap = fastGreys ? t.levelMapFast : 0xFEDCBA9876543210ull;
+-        c.white16 = t.white16;
+-        c.edgeNoDither = t.edgeNoDither;
+-        c.edgeTrim = t.edgeTrim;
+-        c.minTone = t.minTone;
+-        c.knock = t.knock;
+-        c.invert = sInvert;
+-        c.bleach = t.bleach;
+-        c.crush = t.crush;
+-    } else {
+-        // No pass: debug.sf.eink_enhance=0 (the bench's raw profiles), or debug.sf.eink_render
+-        // below 3 (the enhancement pass that was 2 is gone).
+-        c.render = 0;
++        s.invert = sInvert;
+     }
+-    EinkEnhance out = c;
+-    const bool gc16 = out.effectiveMode == 0xb0 || out.effectiveMode == 0x04;
++    const bool gc16 = effectiveMode == 0xb0 || effectiveMode == 0x04;
+     // With the global mode NORMAL or FAST (Default's 0xb3, the wake and sleep modes) the composer
+     // itself sends a GC16 one-shot with dither=3, which the kernel runs when it inherits nothing.
+     // In a page mode (Reading's HD, 0xb1) it sends dither=0.
+     const bool composer1Bit = mode == 0u || mode == 0xb2u || mode == 0xb3u;
+     const nsecs_t now = (sClean1BitUntil != 0 || (gc16 && composer1Bit)) ? systemTime() : 0;
+-    if (out.render >= 3 && out.strength > 0.f) {
++    if (s.pass() && s.strength > 0.f) {
+         if (gc16) {
+             // A GC16 the kernel leaves alone gets the 16-level version, the same as HD: Reading's
+             // pages, smooth text also after a swipe or a reader's menu. Before 2026-12-02 every
+             // page after a swipe went out in 1 bit (jagged text) until an HD update came by chance.
+-            out.mode = (!out.kernelDither || (!composer1Bit && !sKernel1Bit)) ? 2 : 0;
+-        } else if (out.kernelDither && composer1Bit && sClean1BitUntil != 0 &&
++            s.mode = (!t.kernelDither || (!composer1Bit && !sKernel1Bit)) ? 2 : 0;
++        } else if (t.kernelDither && composer1Bit && sClean1BitUntil != 0 &&
+                    now < sClean1BitUntil) {
+             // Keep frames arriving during HWC's 120 ms GC16 batching window 1-bit so they cannot
+             // replace the 1-bit frame while HWC still commits mode=4, dither=3.
+-            out.mode = 0;
++            s.mode = 0;
+         }
+     }
+-    if (trackKernelDither && !out.commitDisabled) {
+-        switch (out.effectiveMode) {
++    if (trackKernelDither && !sCommitDisabled) {
++        switch (effectiveMode) {
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4: // HD, GL16 (Y4/none)
+             case 0xb3: case 0x11:                                            // whole-panel A2
+                 sKernel1Bit = false;
+@@ -1897,18 +1820,17 @@ EinkEnhance getEinkEnhance(bool trackKernelDither) {
+         }
+         if (sClean1BitUntil != 0 && now >= sClean1BitUntil) sClean1BitUntil = 0;
+     }
+-    return out;
++    return frame;
+ }
+ 
+ // The render pass's full version reads its outer ring 3 r away (r = radius), the 16-level
+-// version's contour 1 px away; the cheap FAST version works per pixel.
+-int32_t einkDamagePadding(const EinkEnhance& e) {
+-    if (!e.damagePad) return 0;
+-    float reach = 0.f;
+-    if (e.render >= 3) {
+-        reach = e.mode == 0 ? 3.f * e.radius
+-                            : (e.mode >= 2 && (e.contour16 > 0.f || e.edgeNoDither || e.edgeTrim > 0.f) ? 1.f : 0.f);
+-    }
++// version's contour and edge tests 1 px away; the cheap FAST version works per pixel.
++int32_t einkDamagePadding(const EinkFrame& frame) {
++    const renderengine::EinkSettings& e = frame.settings;
++    if (!frame.damagePad || !e.pass()) return 0;
++    const float reach = e.mode == 0 ? 3.f * e.radius
++            : e.mode >= 2 && (e.contour16 > 0.f || e.edgeNoDither || e.edgeTrim > 0.f) ? 1.f
++                                                                                       : 0.f;
+     // Bounded: the radius comes from a property, and the padded rectangle must not overflow.
+     return reach > 0.f ? std::min(64, static_cast<int32_t>(std::ceil(std::min(reach, 63.f))) + 1)
+                        : 0;
+@@ -1971,37 +1893,10 @@ void Output::setEinkPageTracking(int32_t track) {
+ 
+ void Output::applyEinkEnhance(renderengine::DisplaySettings& settings, bool trackKernelDither,
+                               int32_t* outDamagePad) {
+-    const EinkEnhance eink = getEinkEnhance(trackKernelDither);
+-    if (outDamagePad) *outDamagePad = einkDamagePadding(eink);
+-    settings.einkEnhanceStrength = eink.strength;
+-    settings.einkEnhanceRadius = eink.radius;
+-    settings.einkEnhanceT1 = eink.t1;
+-    settings.einkEnhanceT2 = eink.t2;
+-    settings.einkGate0 = eink.gate0;
+-    settings.einkGate1 = eink.gate1;
+-    settings.einkRender = eink.render;
+-    settings.einkMode = eink.mode;
+-    settings.einkMinority0 = eink.minority0;
+-    settings.einkMinority1 = eink.minority1;
+-    settings.einkMinSpread = eink.minSpread;
+-    settings.einkContour0 = eink.contour0;
+-    settings.einkContourMax = eink.contourMax;
+-    settings.einkContourLight = eink.contourLight;
+-    settings.einkContourSolid = eink.contourSolid;
+-    settings.einkBleach = eink.bleach;
+-    settings.einkCrush = eink.crush;
+-    settings.einkGamma = eink.gamma;
+-    settings.einkGamma16 = eink.gamma16;
+-    settings.einkLevelMap = eink.levelMap;
+-    settings.einkWhite16 = eink.white16;
+-    settings.einkContour16 = eink.contour16;
+-    settings.einkEdgeNoDither = eink.edgeNoDither;
+-    settings.einkEdgeTrim = eink.edgeTrim;
+-    settings.einkMinTone = eink.minTone;
+-    settings.einkKnock = eink.knock;
+-    settings.einkInvert = eink.invert;
+-    settings.einkOffscreen = eink.offscreen;
+-    settings.einkTrack =
++    const EinkFrame frame = getEinkSettings(trackKernelDither);
++    if (outDamagePad) *outDamagePad = einkDamagePadding(frame);
++    settings.eink = frame.settings;
++    settings.eink.track =
+             trackKernelDither ? sEinkPageTracking.load(std::memory_order_relaxed) : 0;
+ }
+ 
+diff --git a/services/surfaceflinger/ScreenCaptureOutput.cpp b/services/surfaceflinger/ScreenCaptureOutput.cpp
+index 28d7616..9c4b723 100644
+--- a/services/surfaceflinger/ScreenCaptureOutput.cpp
++++ b/services/surfaceflinger/ScreenCaptureOutput.cpp
+@@ -92,8 +92,7 @@ renderengine::DisplaySettings ScreenCaptureOutput::generateClientCompositionDisp
+     if (base::GetBoolProperty("debug.sf.eink_enhance.capture", false)) {
+         applyEinkEnhance(clientCompositionDisplay);
+     } else {
+-        clientCompositionDisplay.einkEnhanceStrength = 0.f;
+-        clientCompositionDisplay.einkRender = 0;
++        clientCompositionDisplay.eink = renderengine::EinkSettings{};
+     }
+ 
+     auto renderIntent = static_cast<ui::RenderIntent>(clientCompositionDisplay.renderIntent);
+-- 
+2.50.1 (Apple Git-155)
+

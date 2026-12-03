@@ -15,7 +15,6 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.UserManager;
 import android.provider.Settings;
-import android.util.DisplayMetrics;
 import android.util.Log;
 
 import java.io.IOException;
@@ -58,8 +57,7 @@ final class Defaults {
     private static final int VERSION = 10;
     private static final String TAG = "HiBreakDefaults";
     private static final String THEME_SETTING = "theme_customization_overlay_packages";
-    private static final String CONTRAST_SETTING = "contrast_level"; // Settings.Secure, -1..1
-    static final String HIGH_TEXT_CONTRAST = "high_text_contrast_enabled"; // Settings.Secure
+    private static final String HIGH_TEXT_CONTRAST = "high_text_contrast_enabled"; // Settings.Secure
     static final int BOLD_WEIGHT_ADJUSTMENT = 300;
     private static final String LOCK_SCREEN_QR_SCANNER = "lock_screen_show_qr_code_scanner";
     /** Settings > Security > Fingerprint: unlock without waking the screen first. */
@@ -88,12 +86,19 @@ final class Defaults {
                 Settings.Global.putFloat(cr, Settings.Global.WINDOW_ANIMATION_SCALE, 1f);
                 Settings.Global.putFloat(cr, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f);
                 // Font scale: SettingsProviderHiBreakPro's def_device_font_scale (1.3) applies.
-                Settings.Secure.putFloat(cr, CONTRAST_SETTING, 1f);
                 Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE,
                         Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
                 Settings.Secure.putInt(cr, Settings.Secure.WAKE_GESTURE_ENABLED, 0);
                 Settings.Secure.putInt(cr, LOCK_SCREEN_QR_SCANNER, 0);
                 Settings.Secure.putInt(cr, SFPS_UNLOCK_ANYTIME, 1);
+            }
+            if (applied < 9) {
+                Settings.Secure.putInt(cr, Settings.Secure.FONT_WEIGHT_ADJUSTMENT, 0);
+            }
+            if (applied < 10) {
+                // Migrate legacy per-app modes before adding the default Clock entry below, so
+                // upgrading from v7 preserves any legacy Clock setting the user had.
+                migrateToProfiles(cr);
             }
             if (applied < 8) {
                 java.util.Map<String, Integer> profiles = Eink.getAppProfiles(cr);
@@ -101,12 +106,6 @@ final class Defaults {
                     profiles.put(DESK_CLOCK, Eink.APP_INVERTED);
                     Eink.putAppProfiles(cr, profiles);
                 }
-            }
-            if (applied < 9) {
-                Settings.Secure.putInt(cr, Settings.Secure.FONT_WEIGHT_ADJUSTMENT, 0);
-            }
-            if (applied < 10) {
-                migrateToProfiles(cr);
             }
             Settings.System.putInt(cr, APPLIED, VERSION);
         }
@@ -227,9 +226,7 @@ final class Defaults {
     }
 
     private static boolean applyWhiteWallpaper(Context app) {
-        DisplayMetrics dm = app.getResources().getDisplayMetrics();
-        Bitmap white = Bitmap.createBitmap(Math.max(1, dm.widthPixels),
-                Math.max(1, dm.heightPixels), Bitmap.Config.ARGB_8888);
+        Bitmap white = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888);
         white.eraseColor(Color.WHITE);
         try {
             return WallpaperManager.getInstance(app).setBitmap(white, null, true,

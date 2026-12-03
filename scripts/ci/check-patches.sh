@@ -41,8 +41,12 @@ raw = "https://raw.githubusercontent.com/" + base.split("github.com/", 1)[1] + "
 remotes, default, projects = {}, {}, {}
 
 def load(name):
-    with urllib.request.urlopen(raw + name, timeout=60) as r:
-        root = ET.fromstring(r.read())
+    try:
+        with urllib.request.urlopen(raw + name, timeout=60) as r:
+            root = ET.fromstring(r.read())
+    except Exception as e:
+        print(f"error loading manifest {raw + name}: {e}", file=sys.stderr)
+        sys.exit(2)
     for el in root:
         if el.tag == "remote":
             remotes[el.get("name")] = el.attrib
@@ -90,22 +94,46 @@ case "${1:-}" in
     ;;
   --state)
     shift
-    state="manifest=$(git ls-remote "$manifest_url" "refs/heads/$branch" | cut -c1-12);"
+    manifest_sha="$(git ls-remote "$manifest_url" "refs/heads/$branch" | head -1)"
+    [[ "$manifest_sha" =~ ^[0-9a-f]{40} ]] || { echo "cannot read manifest $manifest_url $branch" >&2; exit 1; }
+    state="manifest=${manifest_sha:0:12};"
+    resolved="$({ series_paths; printf '%s\n' "$@"; } | sort -u | resolve)"
+    [[ -n "$resolved" ]] || { echo "resolved manifest list is empty" >&2; exit 1; }
     while read -r path url rev; do
+      [[ -n "$path" ]] || continue
       [[ "$url" != - ]] || { echo "not in the manifest: $path" >&2; exit 1; }
-      line="$(git ls-remote "$url" "refs/heads/$rev" "refs/tags/$rev" | head -1)"
-      [[ "$line" =~ ^[0-9a-f]{40} ]] || { echo "cannot read $url $rev" >&2; exit 1; }
+      if [[ "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        line="$(printf '%s' "$rev" | tr 'A-F' 'a-f')"
+      else
+        line="$(git ls-remote "$url" "refs/heads/$rev" "refs/tags/$rev" | head -1)"
+        [[ "$line" =~ ^[0-9a-f]{40} ]] || { echo "cannot read $url $rev" >&2; exit 1; }
+      fi
       state+="$path=${line:0:12};"
-    done < <( { series_paths; printf '%s\n' "$@"; } | sort -u | resolve)
+    done <<<"$resolved"
     echo "$state"
     exit
     ;;
 esac
 
-work="${WORK:-$(mktemp -d)}"
-mkdir -p "$work"
-failed=0 merged=0
+if [[ -n "${WORK:-}" ]]; then
+  work="$WORK"
+  mkdir -p "$work"
+else
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+fi
+
+rc=0
+resolved="$(series_paths | resolve)" || rc=$?
+if (( rc > 1 )) || [[ -z "$resolved" ]]; then
+  echo "FAILED: could not resolve patch series against LineageOS manifest ($branch)" >&2
+  exit 1
+fi
+
+failed=0 merged=0 checked=0
 while read -r path url rev; do
+  [[ -n "$path" ]] || continue
+  checked=$((checked + 1))
   if [[ "$url" == - ]]; then
     echo "FAILED $path: not in LineageOS's manifest ($branch); is the patch directory right?"
     failed=1
@@ -119,7 +147,13 @@ while read -r path url rev; do
       git -C "$dir" checkout -q --detach FETCH_HEAD && ok=1
   else
     ok=0
-    git clone -q --depth 1 --filter=blob:none -b "$rev" "$url" "$dir" 2>/dev/null && ok=1
+    if [[ "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      mkdir -p "$dir" && git -C "$dir" init -q &&
+        git -C "$dir" fetch -q --depth 1 --filter=blob:none "$url" "$rev" &&
+        git -C "$dir" checkout -q --detach FETCH_HEAD && ok=1
+    else
+      git clone -q --depth 1 --filter=blob:none -b "$rev" "$url" "$dir" 2>/dev/null && ok=1
+    fi
   fi
   if (( !ok )); then
     echo "FAILED $path: cannot fetch $url ($rev)"
@@ -144,7 +178,12 @@ while read -r path url rev; do
       break   # the rest of the series builds on this patch
     fi
   done
-done < <(series_paths | resolve || true)
+done <<<"$resolved"
+
+if (( checked == 0 )); then
+  echo "FAILED: 0 patch series checked" >&2
+  exit 1
+fi
 
 echo
 if (( failed )); then

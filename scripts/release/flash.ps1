@@ -59,7 +59,41 @@ function Invoke-CaptureStdout {
 }
 
 function Invoke-CaptureAll {
-    param([Parameter(Mandatory)][string]$Exe, [string[]]$Arguments)
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds = 0
+    )
+    if ($TimeoutSeconds -gt 0) {
+        $cmd = Get-Command $Exe -ErrorAction SilentlyContinue
+        $fileName = if ($cmd -and $cmd.Source) { $cmd.Source } else { $Exe }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $fileName
+        $psi.Arguments = (($Arguments | ForEach-Object {
+            if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+        }) -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        try {
+            [void]$p.Start()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+                try { $p.Kill() } catch {}
+                return [pscustomobject]@{ Lines = @(); ExitCode = 124 }
+            }
+            $p.WaitForExit()
+            $combined = ($outTask.Result + "`n" + $errTask.Result)
+            $lines = @($combined -split "`r?`n")
+            return [pscustomobject]@{ Lines = $lines; ExitCode = $p.ExitCode }
+        } finally {
+            $p.Dispose()
+        }
+    }
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -71,13 +105,21 @@ function Invoke-CaptureAll {
     return [pscustomobject]@{ Lines = $lines; ExitCode = $rc }
 }
 
+function Get-AdbProp([string]$Prop) {
+    $res = Invoke-CaptureStdout "adb" @("shell", "getprop", $Prop)
+    if ($res.ExitCode -ne 0) {
+        Fail "adb shell getprop $Prop failed (exit $($res.ExitCode))."
+    }
+    return $res.Output
+}
+
 function Get-FastbootConnected {
     $res = Invoke-CaptureStdout "fastboot" @("devices")
     return ($res.Output.Length -gt 0)
 }
 
 function Get-FastbootVar([string]$Name) {
-    $res = Invoke-CaptureAll "fastboot" @("getvar", $Name)
+    $res = Invoke-CaptureAll "fastboot" @("getvar", $Name) -TimeoutSeconds 5
     foreach ($line in $res.Lines) {
         $s = $line.Trim()
         if ($s -match "^$([regex]::Escape($Name)):\s*(.+)$") {
@@ -129,12 +171,25 @@ function Wait-FastbootMode([string]$WantUserspace) {
     }
 }
 
+$exitCode = 0
 try {
     if (-not (Get-Command adb -ErrorAction SilentlyContinue)) {
-        Fail "adb not found: install Android platform tools and add them to PATH."
+        Fail "adb not found: install official Google Android platform tools and add them to PATH."
     }
-    if (-not (Get-Command fastboot -ErrorAction SilentlyContinue)) {
-        Fail "fastboot not found: install Android platform tools and add them to PATH."
+    $fbCmd = Get-Command fastboot -ErrorAction SilentlyContinue
+    if (-not $fbCmd) {
+        Fail "fastboot not found: install official Google Android platform tools and add them to PATH."
+    }
+    $fbDir = Split-Path -Parent $fbCmd.Source
+    $hasMke2fs = (Get-Command mke2fs -ErrorAction SilentlyContinue) -or
+                 (Test-Path -LiteralPath (Join-Path $fbDir "mke2fs.exe")) -or
+                 (Test-Path -LiteralPath (Join-Path $fbDir "mke2fs"))
+    if (-not $hasMke2fs) {
+        Fail "mke2fs not found next to fastboot or on PATH: install official Google Android platform tools (needed for fastboot -w / format:ext4 metadata)."
+    }
+    $fbVer = Invoke-CaptureAll "fastboot" @("--version") -TimeoutSeconds 5
+    if ($fbVer.ExitCode -ne 0) {
+        Fail "fastboot --version failed: check your Android platform tools installation."
     }
 
     Write-Step "Checking the images"
@@ -182,50 +237,76 @@ try {
 
     $slot = ""
     if ($mode -eq "adb") {
-        $hw = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.hardware")).Output
+        $hw = Get-AdbProp "ro.boot.hardware"
         if ($hw -ne "mt6877") {
             Fail "Unexpected hardware '$hw', expected 'mt6877' (Bigme HiBreak Pro)."
         }
 
         # The serial starts with the model code: B651 is the black-and-white HiBreak Pro.
-        $serial = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.serialno")).Output
+        $serial = Get-AdbProp "ro.serialno"
         if (-not $serial.StartsWith("B651")) {
             Fail "Unexpected serial '$serial': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models."
         }
 
         # Stock or LineageOS, the vendor fingerprint names the region: Bigme/<product>/...
-        $vfp = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.vendor.build.fingerprint")).Output
+        $vfp = Get-AdbProp "ro.vendor.build.fingerprint"
         $parts = $vfp.Split("/")
         $product = if ($parts.Length -ge 2) { $parts[1] } else { "" }
         if ($SupportedProducts -notcontains $product) {
             Fail "Unexpected firmware '$vfp': this ROM supports the $($SupportedProducts -join ', ') firmware of the black-and-white HiBreak Pro (any version), not '$product'."
         }
-        $build = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.build.display.id")).Output
+        $build = Get-AdbProp "ro.build.display.id"
 
-        $locked = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.flash.locked")).Output
-        $vstate = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.vbmeta.device_state")).Output
+        $locked = Get-AdbProp "ro.boot.flash.locked"
+        $vstate = Get-AdbProp "ro.boot.vbmeta.device_state"
         if ($locked -ne "0" -and $vstate -ne "unlocked") {
             Fail "Bootloader is locked (ro.boot.flash.locked='$locked', device_state='$vstate'). Unlock it first: adb reboot bootloader && fastboot flashing unlock"
         }
 
-        $rawSlot = (Invoke-CaptureStdout "adb" @("shell", "getprop", "ro.boot.slot_suffix")).Output
+        $rawSlot = Get-AdbProp "ro.boot.slot_suffix"
         $slot = $rawSlot.TrimStart("_")
         if ($slot -ne "a" -and $slot -ne "b") {
             Fail "Unexpected active slot '$rawSlot'."
         }
         Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build), unlocked, slot $slot"
     } else {
+        # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
+        $serial = Get-FastbootVar "serialno"
+        if ($serial -eq "") {
+            $fbDev = (Invoke-CaptureStdout "fastboot" @("devices")).Output -split "`r?`n" |
+                Where-Object { $_.Trim().Length -gt 0 } | Select-Object -First 1
+            if ($fbDev) { $serial = ($fbDev.Trim() -split '\s+')[0] }
+        }
+        if (-not $serial.StartsWith("B651")) {
+            Fail "Unexpected serial '$serial': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models."
+        }
+
+        # If started directly in fastbootd (e.g. stock fastbootd), reboot to bootloader first so
+        # unlocked state is verified and LineageOS recovery (boot_<slot>) is always flashed.
+        if ($mode -eq "fastbootd") {
+            Write-Step "Rebooting from fastbootd to the bootloader to verify unlock state"
+            Invoke-Native fastboot @("reboot", "bootloader")
+            Start-Sleep -Seconds 2
+            Wait-FastbootMode "no"
+            $mode = "bootloader"
+        }
+
         $slot = Get-FastbootSlot
         if ($slot -eq "") {
             Fail "Could not read current-slot from fastboot."
         }
-        if ($mode -eq "bootloader") {
-            $unlocked = Get-FastbootVar "unlocked"
-            if ($unlocked -ine "yes") {
-                Fail "Bootloader reports unlocked='$unlocked' (must be unlocked before flashing)."
-            }
+        $unlocked = Get-FastbootVar "unlocked"
+        if ($unlocked -ine "yes") {
+            Fail "Bootloader reports unlocked='$unlocked' (must be unlocked before flashing)."
         }
-        Write-Host "phone detected in $mode mode on slot $slot (resuming install)"
+        Write-Host "phone detected in $mode mode (serial $serial), unlocked, slot $slot"
+        Write-Host ""
+        Write-Host "WARNING: Firmware region ($($SupportedProducts -join ', ')) cannot be verified in fastboot mode." -ForegroundColor Yellow
+        Write-Host "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA." -ForegroundColor Yellow
+        $regionAnswer = Read-Host "Type EEA to confirm this is an EEA HiBreak Pro"
+        if ($regionAnswer -cne "EEA") {
+            Fail "Cancelled."
+        }
     }
 
     Write-Host ""
@@ -241,6 +322,7 @@ try {
     if ($mode -eq "adb") {
         Write-Step "Rebooting to the bootloader"
         Invoke-Native adb @("reboot", "bootloader")
+        Start-Sleep -Seconds 2
         Wait-FastbootMode "no"
         $mode = "bootloader"
     }
@@ -254,6 +336,7 @@ try {
         Write-Step "Flashing LineageOS recovery (boot_$slot) and entering fastbootd"
         Invoke-Native fastboot @("flash", "boot_$slot", "boot.img")
         Invoke-Native fastboot @("reboot", "fastboot")
+        Start-Sleep -Seconds 2
         Wait-FastbootMode "yes"
         $mode = "fastbootd"
     }
@@ -276,6 +359,7 @@ try {
 
         Write-Step "Rebooting to the bootloader"
         Invoke-Native fastboot @("reboot", "bootloader")
+        Start-Sleep -Seconds 2
         Wait-FastbootMode "no"
     }
 
@@ -299,6 +383,8 @@ try {
 } catch {
     Write-Host ""
     Write-Host "ERROR: $_" -ForegroundColor Red
+    $exitCode = 1
+} finally {
     if ($script:Flashing) {
         Write-Host ""
         Write-Host "========================================================================" -ForegroundColor Yellow
@@ -309,5 +395,5 @@ try {
         Write-Host "resume safely." -ForegroundColor Yellow
         Write-Host "========================================================================" -ForegroundColor Yellow
     }
-    exit 1
 }
+if ($exitCode -ne 0) { exit $exitCode }

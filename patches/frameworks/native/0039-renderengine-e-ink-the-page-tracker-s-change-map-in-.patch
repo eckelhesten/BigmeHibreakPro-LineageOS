@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:36:04 +0100
+Subject: [PATCH 39/39] renderengine: e-ink: the page tracker's change map in
+ two 4x4 passes
+
+A measured frame (Reading, a held page turn) compared the frame with the reference in one pass of
+16x16 pixels per output pixel: ~5,400 fragments of 512 reads each. readPixels waited ~10 ms for
+the GPU on every frame of a Kindle page turn (perfetto, 2026-12-03), where a whole scroll frame's
+GPU work is ~2 ms. The map is now made in two passes, 4x4 pixels of the frame per pixel of a
+quarter-size map, then 4x4 of those per block: the same blocks, with 16 times as many fragments
+of 32 and 16 reads. Edge reads clamp to a column or row of the same block in both passes.
+
+Checked on the CPU (skia-python) against the one-pass shader: identical maps for Kindle pages,
+rotated pages and random frames of 1648x824, 824x1648, 1001x777, 33x17, 16x16, 1x1 and 3x5 with
+single-pixel changes of 1, 2, 3 and 40 levels, edges and corners included (49 cases).
+---
+ libs/renderengine/skia/EinkPageTracker.cpp | 92 ++++++++++++++++------
+ libs/renderengine/skia/EinkPageTracker.h   |  1 +
+ 2 files changed, 68 insertions(+), 25 deletions(-)
+
+diff --git a/libs/renderengine/skia/EinkPageTracker.cpp b/libs/renderengine/skia/EinkPageTracker.cpp
+index afb7461..04a4153 100644
+--- a/libs/renderengine/skia/EinkPageTracker.cpp
++++ b/libs/renderengine/skia/EinkPageTracker.cpp
+@@ -37,17 +37,24 @@ namespace android::renderengine::skia {
+ 
+ namespace {
+ 
+-// One output pixel per 16x16 block of the frame: white where any pixel of the block differs from
+-// the reference by more than 1/255 in any channel. Both are compositions of the same pipeline, so
+-// an app that draws the same page again gives the same pixels.
++// The share of changed 16x16 blocks, in two passes over 4x4 pixels each. With one pass over
++// 16x16 pixels per output pixel (~5,400 fragments of 512 reads each), measure waited ~10 ms for
++// the GPU on every frame of a page turn (perfetto, Kindle, 2026-12-03), where a whole scroll
++// frame's GPU work is ~2 ms. Two passes give the same blocks with 16 times as many fragments, of
++// 32 and 16 reads. Reads past the right or bottom edge clamp to the last column or row, which
++// belongs to the same block in both passes.
++//
++// First pass, one output pixel per 4x4 block of the frame: white where any pixel of the block
++// differs from the reference by more than 1/255 in any channel. Both are compositions of the same
++// pipeline, so an app that draws the same page again gives the same pixels.
+ const char* const kChangeSkSL = R"(
+     uniform shader a;
+     uniform shader b;
+     half4 main(float2 xy) {
+-        float2 o = floor(xy) * 16.0 + 0.5;
++        float2 o = floor(xy) * 4.0 + 0.5;
+         half d = 0.0;
+-        for (int y = 0; y < 16; y++) {
+-            for (int x = 0; x < 16; x++) {
++        for (int y = 0; y < 4; y++) {
++            for (int x = 0; x < 4; x++) {
+                 float2 p = o + float2(float(x), float(y));
+                 half3 e = abs(a.eval(p).rgb - b.eval(p).rgb);
+                 d = max(d, max(e.r, max(e.g, e.b)));
+@@ -58,6 +65,37 @@ const char* const kChangeSkSL = R"(
+     }
+ )";
+ 
++// Second pass, one output pixel per 4x4 pixels of the first (a 16x16 block of the frame): white
++// where any of them is.
++const char* const kAnySkSL = R"(
++    uniform shader m;
++    half4 main(float2 xy) {
++        float2 o = floor(xy) * 4.0 + 0.5;
++        half c = 0.0;
++        for (int y = 0; y < 4; y++) {
++            for (int x = 0; x < 4; x++) {
++                c = max(c, m.eval(o + float2(float(x), float(y))).r);
++            }
++        }
++        return half4(c, c, c, 1.0);
++    }
++)";
++
++sk_sp<SkRuntimeEffect> makeEffect(const char* sksl, const char* what) {
++    auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(sksl));
++    LOG_ALWAYS_FATAL_IF(!effect, "e-ink %s shader: %s", what, error.c_str());
++    return effect;
++}
++
++// A surface of `size` in `like`'s GPU context, `surface` itself while it fits.
++bool fitSurface(sk_sp<SkSurface>& surface, SkISize size, SkSurface* like) {
++    if (!surface || surface->width() != size.width() || surface->height() != size.height() ||
++        surface->recordingContext() != like->recordingContext()) {
++        surface = like->makeSurface(SkImageInfo::MakeN32Premul(size));
++    }
++    return surface != nullptr;
++}
++
+ } // namespace
+ 
+ void EinkPageTracker::track(int32_t track, const sk_sp<SkImage>& frame, SkSurface* like) {
+@@ -102,40 +140,44 @@ void EinkPageTracker::track(int32_t track, const sk_sp<SkImage>& frame, SkSurfac
+ 
+ void EinkPageTracker::reset() {
+     mReference.reset();
++    mQuarter.reset();
+     mMap.reset();
+     mValid = false;
+ }
+ 
+ float EinkPageTracker::measure(const sk_sp<SkImage>& frame, SkSurface* like) {
+-    static const sk_sp<SkRuntimeEffect> sEffect = [] {
+-        auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(kChangeSkSL));
+-        LOG_ALWAYS_FATAL_IF(!effect, "e-ink change shader: %s", error.c_str());
+-        return effect;
+-    }();
+-    const int w = (mReference->width() + 15) / 16;
+-    const int h = (mReference->height() + 15) / 16;
+-    const SkImageInfo mapInfo = SkImageInfo::MakeN32Premul(w, h);
+-    if (!mMap || mMap->width() != w || mMap->height() != h ||
+-        mMap->recordingContext() != like->recordingContext()) {
+-        mMap = like->makeSurface(mapInfo);
+-        if (!mMap) return 1.f;
+-    }
++    static const sk_sp<SkRuntimeEffect> sChange = makeEffect(kChangeSkSL, "change");
++    static const sk_sp<SkRuntimeEffect> sAny = makeEffect(kAnySkSL, "change map");
++    const SkISize quarter{(mReference->width() + 3) / 4, (mReference->height() + 3) / 4};
++    const SkISize blocks{(quarter.width() + 3) / 4, (quarter.height() + 3) / 4};
++    if (!fitSurface(mQuarter, quarter, like) || !fitSurface(mMap, blocks, like)) return 1.f;
++    const SkSamplingOptions nearest(SkFilterMode::kNearest);
++    SkPaint paint;
++    paint.setBlendMode(SkBlendMode::kSrc);
+     {
+         // The snapshot is taken before the reference is drawn into again (no copy).
+-        SkRuntimeShaderBuilder builder(sEffect);
+-        const SkSamplingOptions nearest(SkFilterMode::kNearest);
++        SkRuntimeShaderBuilder builder(sChange);
+         builder.child("a") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, nearest);
+         builder.child("b") = mReference->makeImageSnapshot()->makeShader(SkTileMode::kClamp,
+                                                                          SkTileMode::kClamp,
+                                                                          nearest);
+-        SkPaint paint;
+         paint.setShader(builder.makeShader());
+-        paint.setBlendMode(SkBlendMode::kSrc);
++        mQuarter->getCanvas()->drawPaint(paint);
++    }
++    {
++        SkRuntimeShaderBuilder builder(sAny);
++        builder.child("m") = mQuarter->makeImageSnapshot()->makeShader(SkTileMode::kClamp,
++                                                                       SkTileMode::kClamp,
++                                                                       nearest);
++        paint.setShader(builder.makeShader());
+         mMap->getCanvas()->drawPaint(paint);
+     }
+     // Waits for this frame's composition: only for a frame EinkMotion holds back anyway.
+-    std::vector<uint32_t> map(static_cast<size_t>(w) * static_cast<size_t>(h));
+-    if (!mMap->readPixels(mapInfo, map.data(), static_cast<size_t>(w) * sizeof(uint32_t), 0, 0)) {
++    const SkImageInfo mapInfo = SkImageInfo::MakeN32Premul(blocks);
++    std::vector<uint32_t> map(static_cast<size_t>(blocks.width()) *
++                              static_cast<size_t>(blocks.height()));
++    if (!mMap->readPixels(mapInfo, map.data(),
++                          static_cast<size_t>(blocks.width()) * sizeof(uint32_t), 0, 0)) {
+         return 1.f;
+     }
+     size_t count = 0;
+diff --git a/libs/renderengine/skia/EinkPageTracker.h b/libs/renderengine/skia/EinkPageTracker.h
+index 4f60df3..8382acd 100644
+--- a/libs/renderengine/skia/EinkPageTracker.h
++++ b/libs/renderengine/skia/EinkPageTracker.h
+@@ -44,6 +44,7 @@ private:
+     bool mValid = false;
+     uint64_t mFrame = 0; // the EinkTrack frame and epoch the reference is from
+     uint64_t mEpoch = 0;
++    sk_sp<SkSurface> mQuarter; // one pixel per 4x4 block of a comparison
+     sk_sp<SkSurface> mMap; // one pixel per 16x16 block of a comparison
+ };
+ 

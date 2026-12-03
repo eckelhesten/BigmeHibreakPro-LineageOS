@@ -48,12 +48,50 @@ MICROG_CERT=""
 for f in "$SRC"/vendor/microg/*GmsCore*.apk "$SRC"/vendor/microg/*/GmsCore*.apk; do
   MICROG_CERT=$(cert "$f"); break
 done
+# Google's Play Services (GmsCore) certificate SHA-256 (matches ComputerEngine.MICROG_FAKE_SIGNATURE).
+GOOGLE_CERT=f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83
+
+# Collect all privileged permissions declared in the source tree once, so missing privapp-permissions
+# entries for apps that actually request a privileged permission fail the check (not just "note:").
+PRIV_PERMS_FILE="$work/priv_perms.txt"
+if [ -d "$SRC/frameworks/base" ]; then
+  python3 - "$SRC" "$PRIV_PERMS_FILE" <<'PY' || rm -f "$PRIV_PERMS_FILE"
+import os, re, sys
+src, out = sys.argv[1], sys.argv[2]
+priv = set()
+for sub in ("frameworks/base", "packages/modules", "packages/services", "packages/apps", "packages/providers"):
+    root_dir = os.path.join(src, sub)
+    if not os.path.isdir(root_dir):
+        continue
+    for dp, _, fns in os.walk(root_dir):
+        if "AndroidManifest.xml" not in fns:
+            continue
+        try:
+            s = open(os.path.join(dp, "AndroidManifest.xml"), errors="replace").read()
+        except OSError:
+            continue
+        if "<permission" not in s:
+            continue
+        s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+        for m in re.finditer(r"<permission\s(.*?)/?>", s, re.S):
+            a = m.group(1)
+            n = re.search(r'android:name="([^"]+)"', a)
+            lvl = re.search(r'android:protectionLevel="([^"]+)"', a)
+            if n and lvl and "privileged" in lvl.group(1):
+                priv.add(n.group(1))
+if len(priv) > 50:
+    with open(out, "w") as f:
+        for p in sorted(priv):
+            f.write(p + "\n")
+PY
+fi
 
 declare -A APPS
 flavors=()
-for d in "$DIST"/*/; do
-  d=${d%/}
-  f=$(basename "$d"); flavors+=("$f")
+for f in vanilla microg gapps; do
+  d="$DIST/$f"
+  [ -d "$d" ] || continue
+  flavors+=("$f")
   echo "== $f"
   m=$work/$f
   for p in system system_ext product; do
@@ -106,27 +144,40 @@ for d in "$DIST"/*/; do
       [ -z "$companion" ] || err "microG Companion in gapps: $companion"
       if [ -n "$gms" ]; then
         c=$(cert "$gms")
-        [ -n "$c" ] && [ "$c" != "$MICROG_CERT" ] && ok "GmsCore signed by Google ($c)" || err "GmsCore cert '$c'"
+        [ "$c" = "$GOOGLE_CERT" ] && ok "GmsCore signed by Google ($c)" || err "GmsCore cert '$c' (expected Google $GOOGLE_CERT)"
       fi ;;
   esac
 
   # Every privileged app needs its permissions declared in a privapp-permissions XML
   # (ro.control_privapp_permissions=enforce on user builds: a missing one stops the boot)
   missing=0
+  missing_priv=0
   for base in "$S" "$SE" "$PR"; do
     for apk in "$base"/priv-app/*/*.apk; do
       pkg=$("$SRC"/prebuilts/sdk/tools/linux/bin/aapt2 dump packagename "$apk" 2>/dev/null)
       [ -n "$pkg" ] || continue
       if ! grep -rqsF "package=\"$pkg\"" "$S/etc/permissions" "$SE/etc/permissions" "$PR/etc/permissions"; then
-        # Apps that ask for no privileged permission need no file
-        if "$SRC"/prebuilts/sdk/tools/linux/bin/aapt2 dump permissions "$apk" 2>/dev/null | grep -q "uses-permission"; then
-          echo "  note: no privapp-permissions entry for $pkg (${apk#"$m"/})"; missing=$((missing + 1))
+        perms=$("$SRC"/prebuilts/sdk/tools/linux/bin/aapt2 dump permissions "$apk" 2>/dev/null \
+          | sed -n "s/.*uses-permission[^:]*: name='\([^']*\)'.*/\1/p" | sort -u)
+        if [ -n "$perms" ]; then
+          if [ -s "$PRIV_PERMS_FILE" ]; then
+            needed=$(comm -12 <(printf '%s\n' "$perms") "$PRIV_PERMS_FILE")
+            if [ -n "$needed" ]; then
+              err "missing privapp-permissions for $pkg (${apk#"$m"/}): $(echo "$needed" | tr '\n' ' ')"
+              missing_priv=$((missing_priv + 1))
+            fi
+          else
+            echo "  note: no privapp-permissions entry for $pkg (${apk#"$m"/})"; missing=$((missing + 1))
+          fi
         fi
       fi
     done
   done
-  [ "$missing" = 0 ] && ok "every privileged app has a privapp-permissions entry" \
-    || echo "  ($missing privileged apps without an entry: harmless only if they use no privileged permission)"
+  if [ "$missing_priv" = 0 ] && [ "$missing" = 0 ]; then
+    ok "every privileged app has its privapp-permissions entry"
+  elif [ "$missing" -gt 0 ]; then
+    echo "  ($missing privileged apps without an entry; source tree unavailable to filter privileged permissions)"
+  fi
 
   # OTA zip: payload and A/B metadata
   if [ -n "$zip" ]; then
@@ -137,6 +188,7 @@ for d in "$DIST"/*/; do
   fi
   du -h "$d"/{system,system_ext,product}.img 2>/dev/null | sed 's/^/  size: /'
 done
+[ "${#flavors[@]}" -gt 0 ] || err "no flavour directories (vanilla/microg/gapps) found in $DIST"
 
 # What differs between flavours: anything beyond the Google-services apps leaked from another build
 echo "== app differences (relative to vanilla)"

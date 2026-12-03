@@ -88,10 +88,16 @@ for name, fmt in sorted(hals):
         for v in sorted(e["versions"], key=hidl_key):
             print(f'        <version>{escape(v)}</version>')
     elif e["versions"]:
-        bounds = [aidl_bounds(v) for v in e["versions"]]
-        lo = min(b[0] for b in bounds)
-        hi = max(b[1] for b in bounds)
-        print(f'        <version>{lo}</version>' if lo == hi else f'        <version>{lo}-{hi}</version>')
+        try:
+            bounds = [aidl_bounds(v) for v in e["versions"]]
+        except ValueError:
+            # Some non-HIDL HALs (e.g. native) declare dotted major.minor versions.
+            for v in sorted(e["versions"], key=hidl_key):
+                print(f'        <version>{escape(v)}</version>')
+        else:
+            lo = min(b[0] for b in bounds)
+            hi = max(b[1] for b in bounds)
+            print(f'        <version>{lo}</version>' if lo == hi else f'        <version>{lo}-{hi}</version>')
     all_ifaces = sorted(set(e["ifaces"]) | set(e["regex_ifaces"]))
     for i in all_ifaces:
         print(f'        <interface>\n            <name>{escape(i)}</name>')

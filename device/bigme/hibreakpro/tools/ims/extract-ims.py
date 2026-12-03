@@ -50,6 +50,8 @@ android_app_import {
 
 
 def dex_classes(b):
+    if len(b) < 0x70 or b[:4] != b"dex\n":
+        sys.exit(f"invalid DEX header (magic={b[:4]!r}, len={len(b)})")
     type_ids_size, type_ids_off = struct.unpack_from("<II", b, 0x40)
     class_defs_size, class_defs_off = struct.unpack_from("<II", b, 0x60)
     string_ids_off = struct.unpack_from("<I", b, 0x3C)[0]
@@ -68,6 +70,15 @@ def dex_classes(b):
     return out
 
 
+def is_sig_entry(name):
+    if not name.startswith("META-INF/"):
+        return False
+    base = name[len("META-INF/"):]
+    if "/" in base:
+        return False
+    return base == "MANIFEST.MF" or base.endswith((".SF", ".RSA", ".DSA", ".EC"))
+
+
 def only_dex(path):
     with zipfile.ZipFile(path) as z:
         dexes = [n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex")]
@@ -77,11 +88,16 @@ def only_dex(path):
 
 
 def write_aligned(zout, info, data):
-    """Store uncompressed entries 4-byte aligned (resources.arsc must be; dex should be)."""
+    """Store uncompressed entries 4-byte aligned using a valid PKZIP 0xd935 extra-field TLV."""
     if info.compress_type == zipfile.ZIP_STORED:
-        offset = zout.fp.tell() + 30 + len(info.filename.encode())
+        offset = zout.fp.tell() + 30 + len(info.filename.encode("utf-8"))
         pad = (-offset) % 4
-        info.extra = b"\0" * pad
+        if pad:
+            # PKZIP extra fields require a 4-byte <HH> (header_id, data_size) TLV header.
+            # Using data_size=pad yields total extra length 4+pad, preserving 4-byte alignment.
+            info.extra = struct.pack("<HH", 0xD935, pad) + (b"\0" * pad)
+        else:
+            info.extra = b""
     zout.writestr(info, data)
 
 
@@ -108,28 +124,34 @@ def main():
                 seen[c] = label
 
         tmp = os.path.join(outdir, "ImsService.apk.tmp")
-        with zipfile.ZipFile(tmp, "w") as zout:
-            for info in zin.infolist():
-                if info.filename.startswith("META-INF/"):
-                    continue  # stock signature; the build signs with our platform key
-                data = zin.read(info)
-                new = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
-                new.compress_type = info.compress_type
-                new.external_attr = info.external_attr
-                write_aligned(zout, new, data)
-                if info.filename == "classes.dex":
-                    for n, dex in enumerate(extra, start=2):
-                        d = zipfile.ZipInfo(f"classes{n}.dex", date_time=(2009, 1, 1, 0, 0, 0))
-                        d.compress_type = zipfile.ZIP_STORED
-                        write_aligned(zout, d, dex)
-        os.replace(tmp, os.path.join(outdir, "ImsService.apk"))
+        try:
+            with zipfile.ZipFile(tmp, "w") as zout:
+                for info in zin.infolist():
+                    if is_sig_entry(info.filename):
+                        continue  # stock signature; the build signs with our platform key
+                    data = zin.read(info)
+                    new = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+                    new.compress_type = info.compress_type
+                    new.external_attr = info.external_attr
+                    write_aligned(zout, new, data)
+                    if info.filename == "classes.dex":
+                        for n, dex in enumerate(extra, start=2):
+                            d = zipfile.ZipInfo(f"classes{n}.dex", date_time=(2009, 1, 1, 0, 0, 0))
+                            d.compress_type = zipfile.ZIP_STORED
+                            write_aligned(zout, d, dex)
+            os.replace(tmp, os.path.join(outdir, "ImsService.apk"))
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
 
     with open(os.path.join(outdir, "Android.bp"), "w") as f:
         f.write(ANDROID_BP)
     with open(os.path.join(outdir, "SOURCES.txt"), "w") as f:
         f.write("# sha256 of the stock files ImsService.apk was built from (system_ext)\n")
         for rel in [APK] + LIBS:
-            h = hashlib.sha256(open(os.path.join(a.stock, rel), "rb").read()).hexdigest()
+            with open(os.path.join(a.stock, rel), "rb") as sf:
+                h = hashlib.sha256(sf.read()).hexdigest()
             f.write(f"{h}  {rel}\n")
     print(f"wrote {outdir}/ImsService.apk ({len(seen)} classes in 3 dex files)")
 

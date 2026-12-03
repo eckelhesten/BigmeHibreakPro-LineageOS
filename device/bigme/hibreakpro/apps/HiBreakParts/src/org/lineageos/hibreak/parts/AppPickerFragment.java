@@ -16,6 +16,7 @@ import java.util.List;
 /** Picks the app a side key launches; stores "app:<package>". */
 public class AppPickerFragment extends PreferenceFragmentCompat {
     static final String ARG_KEY = "key";
+    private boolean mPicked;
 
     @Override
     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
@@ -43,6 +44,8 @@ public class AppPickerFragment extends PreferenceFragmentCompat {
                     pref.setIcon(app.icon);
                     pref.setPersistent(false);
                     pref.setOnPreferenceClickListener(p -> {
+                        if (mPicked) return true;
+                        mPicked = true;
                         store.putString(key, "app:" + app.packageName);
                         if (isAdded()) getParentFragmentManager().popBackStack();
                         return true;

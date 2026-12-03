@@ -3,6 +3,7 @@
  */
 package org.lineageos.hibreak.parts;
 
+import android.content.ContentResolver;
 import android.database.ContentObserver;
 import android.os.Handler;
 import android.os.Looper;
@@ -13,6 +14,7 @@ import android.service.quicksettings.TileService;
 /** Reading on or off: switches the global e-ink profile between Default and Reading. */
 public class EinkModeTile extends TileService {
 
+    private ContentResolver mDeviceResolver;
     private boolean mListening;
     private final ContentObserver mObserver = new ContentObserver(
             new Handler(Looper.getMainLooper())) {
@@ -23,9 +25,20 @@ public class EinkModeTile extends TileService {
     };
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        mDeviceResolver = SystemSettingsStore.deviceResolver(this);
+    }
+
+    private ContentResolver deviceResolver() {
+        if (mDeviceResolver == null) mDeviceResolver = SystemSettingsStore.deviceResolver(this);
+        return mDeviceResolver;
+    }
+
+    @Override
     public void onStartListening() {
         if (!mListening) {
-            SystemSettingsStore.deviceResolver(this).registerContentObserver(
+            deviceResolver().registerContentObserver(
                     Settings.System.getUriFor(Keys.EINK_PROFILE), false, mObserver);
             mListening = true;
         }
@@ -45,23 +58,23 @@ public class EinkModeTile extends TileService {
 
     private void unregisterObserver() {
         if (mListening) {
-            SystemSettingsStore.deviceResolver(this).unregisterContentObserver(mObserver);
+            deviceResolver().unregisterContentObserver(mObserver);
             mListening = false;
         }
     }
 
     @Override
     public void onClick() {
-        Eink.setProfile(SystemSettingsStore.deviceResolver(this),
-                Eink.getProfile(SystemSettingsStore.deviceResolver(this)) == Eink.PROFILE_READING
-                        ? Eink.PROFILE_DEFAULT : Eink.PROFILE_READING);
+        ContentResolver cr = deviceResolver();
+        Eink.setProfile(cr, Eink.getProfile(cr) == Eink.PROFILE_READING
+                ? Eink.PROFILE_DEFAULT : Eink.PROFILE_READING);
         refresh();
     }
 
     private void refresh() {
         Tile tile = getQsTile();
         if (tile == null) return;
-        boolean reading = Eink.getProfile(SystemSettingsStore.deviceResolver(this)) == Eink.PROFILE_READING;
+        boolean reading = Eink.getProfile(deviceResolver()) == Eink.PROFILE_READING;
         tile.setState(reading ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.setSubtitle(null);
         tile.updateTile();

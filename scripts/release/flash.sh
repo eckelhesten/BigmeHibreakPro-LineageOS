@@ -35,21 +35,42 @@ WARN
 }
 trap on_exit EXIT
 
+run_timeout() {
+  local secs=$1; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$secs" "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+  else
+    "$@" &
+    local pid=$!
+    ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
+    local watcher=$!
+    local rc=0
+    wait "$pid" 2>/dev/null || rc=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    return "$rc"
+  fi
+}
+
 fb_var() {
   local name=$1 out
-  out=$(fastboot getvar "$name" 2>&1 || true)
+  out=$(run_timeout 5 fastboot getvar "$name" 2>&1 || true)
   printf '%s\n' "$out" | sed -n "s/^${name}:[[:space:]]*//p" | head -1 | tr -d '\r'
 }
 
 fb_connected() {
-  fastboot devices 2>/dev/null | grep -q .
+  fastboot devices 2>/dev/null | tr -d '\r' | grep -q .
 }
 
 # Exactly one phone, over adb and fastboot together: with two, every command could go to either.
 one_device() {
   local n
-  n=$( { adb devices 2>/dev/null | sed 1d | grep -E '[[:space:]](device|recovery|sideload|unauthorized)$' || true
-         fastboot devices 2>/dev/null || true; } | grep -c . || true)
+  n=$( { adb devices 2>/dev/null | tr -d '\r' | sed 1d | grep -E '[[:space:]](device|recovery|sideload|unauthorized)$' || true
+         fastboot devices 2>/dev/null | tr -d '\r' || true; } | grep -c . || true)
   [ "${n:-0}" -le 1 ] || die "${n} phones connected: connect only the one to flash"
 }
 
@@ -93,8 +114,13 @@ wait_fastboot_mode() {
   fi
 }
 
-command -v adb >/dev/null || die "adb not found: install Android platform tools"
-command -v fastboot >/dev/null || die "fastboot not found: install Android platform tools"
+command -v adb >/dev/null || die "adb not found: install official Google Android platform tools"
+command -v fastboot >/dev/null || die "fastboot not found: install official Google Android platform tools"
+fb_dir=$(dirname "$(command -v fastboot)")
+if ! command -v mke2fs >/dev/null 2>&1 && [ ! -x "$fb_dir/mke2fs" ] && [ ! -x "$fb_dir/mke2fs.exe" ]; then
+  die "mke2fs not found next to fastboot or on PATH: install official Google Android platform tools (needed for fastboot -w / format:ext4 metadata)"
+fi
+fastboot --version >/dev/null 2>&1 || die "fastboot --version failed: check your Android platform tools installation"
 
 step "Checking the images"
 [ -s SHA256SUMS ] || die "SHA256SUMS is missing or empty"
@@ -103,7 +129,7 @@ if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a
 step "Detecting the phone"
 one_device
 mode=""
-if [ "$(adb get-state 2>/dev/null || true)" = device ]; then
+if [ "$(adb get-state 2>/dev/null | tr -d '\r' || true)" = device ]; then
   mode=adb
 elif fb_connected; then
   if [ "$(fb_userspace)" = yes ]; then
@@ -150,16 +176,39 @@ if [ "$mode" = adb ]; then
   esac
   echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}), unlocked, slot ${slot}"
 else
+  # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
+  serial=$(fb_var serialno)
+  if [ -z "$serial" ]; then
+    serial=$(fastboot devices 2>/dev/null | tr -d '\r' | awk 'NR==1 { print $1 }')
+  fi
+  case "$serial" in
+    B651*) ;;
+    *) die "unexpected serial '${serial}': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models" ;;
+  esac
+
+  # If started directly in fastbootd (e.g. stock fastbootd), reboot to bootloader first so
+  # unlocked state is verified and LineageOS recovery (boot_<slot>) is always flashed.
+  if [ "$mode" = fastbootd ]; then
+    step "Rebooting from fastbootd to the bootloader to verify unlock state"
+    fastboot reboot bootloader
+    sleep 2
+    wait_fastboot_mode no
+    mode=bootloader
+  fi
+
   slot=$(fb_slot)
   [ -n "$slot" ] || die "could not read current-slot from fastboot"
-  if [ "$mode" = bootloader ]; then
-    unlocked=$(fb_var unlocked)
-    case "$unlocked" in
-      yes|YES|Yes) ;;
-      *) die "bootloader reports unlocked='${unlocked}' (must be unlocked before flashing)" ;;
-    esac
-  fi
-  echo "phone detected in ${mode} mode on slot ${slot} (resuming install)"
+  unlocked=$(fb_var unlocked)
+  case "$unlocked" in
+    yes|YES|Yes) ;;
+    *) die "bootloader reports unlocked='${unlocked}' (must be unlocked before flashing)" ;;
+  esac
+  echo "phone detected in ${mode} mode (serial ${serial}), unlocked, slot ${slot}"
+  echo
+  echo "WARNING: Firmware region (${SUPPORTED_PRODUCTS}) cannot be verified in fastboot mode."
+  echo "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA."
+  read -r -p "Type EEA to confirm this is an EEA HiBreak Pro: " region_answer
+  [ "$region_answer" = EEA ] || die "cancelled"
 fi
 
 echo
@@ -173,6 +222,7 @@ FLASHING=1
 if [ "$mode" = adb ]; then
   step "Rebooting to the bootloader"
   adb reboot bootloader
+  sleep 2
   wait_fastboot_mode no
   mode=bootloader
 fi
@@ -189,6 +239,7 @@ if [ "$mode" = bootloader ]; then
   step "Flashing LineageOS recovery (boot_${slot}) and entering fastbootd"
   fastboot flash "boot_${slot}" boot.img
   fastboot reboot fastboot
+  sleep 2
   wait_fastboot_mode yes
   mode=fastbootd
 fi
@@ -211,6 +262,7 @@ if [ "$mode" = fastbootd ]; then
 
   step "Rebooting to the bootloader"
   fastboot reboot bootloader
+  sleep 2
   wait_fastboot_mode no
 fi
 

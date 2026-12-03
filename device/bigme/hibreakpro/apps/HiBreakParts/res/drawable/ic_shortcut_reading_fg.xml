@@ -6,8 +6,8 @@
     <group android:translateX="27" android:translateY="27"
         android:scaleX="2.25" android:scaleY="2.25">
         <path android:fillColor="#FF000000" android:fillType="evenOdd"
-            pathData="M12,2A10,10 0 1,1 12,22A10,10 0 1,1 12,2ZM12,4A8,8 0 1,0 12,20A8,8 0 1,0 12,4Z" />
+            android:pathData="M12,2A10,10 0 1,1 12,22A10,10 0 1,1 12,2ZM12,4A8,8 0 1,0 12,20A8,8 0 1,0 12,4Z" />
         <path android:fillColor="#FF000000"
-            pathData="M12,4A8,8 0 0,0 12,20Z" />
+            android:pathData="M12,4A8,8 0 0,0 12,20Z" />
     </group>
 </vector>

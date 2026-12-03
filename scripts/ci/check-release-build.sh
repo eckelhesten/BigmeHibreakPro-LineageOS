@@ -174,9 +174,13 @@ elif grep -q '^ro.build.type=user$' "$P/system/build.prop"; then
     python3 - "$P/boot.img" <<'EOF' || bad=1
 import gzip, lzma, struct, sys
 d = open(sys.argv[1], "rb").read()
-if d[:8] != b"ANDROID!":
-    sys.exit(0)
+if len(d) < 48 or d[:8] != b"ANDROID!":
+    print("INVALID BOOT.IMG MAGIC:", repr(d[:8]))
+    sys.exit(1)
 ksz, _, rsz, _, _, _, _, page, ver, _ = struct.unpack_from("<10I", d, 8)
+if ver > 2 or page == 0:
+    print(f"UNEXPECTED BOOT.IMG HEADER: ver={ver}, page={page}")
+    sys.exit(1)
 off = page + ((ksz + page - 1) // page) * page
 ramdisk = d[off:off + rsz]
 if ramdisk[:2] == b"\x1f\x8b":

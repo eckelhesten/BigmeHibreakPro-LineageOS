@@ -1,4 +1,4 @@
-From f31b11eeb4cb7a4d6e7c2317c6be7dcf1a1ee800 Mon Sep 17 00:00:00 2001
+From 7f93795a6be48850e9636be1c2a8955b688f2936 Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Mon, 23 Nov 2026 23:26:51 +0000
 Subject: [PATCH] bluetooth/audio: system variants for a system-side Bluetooth
@@ -16,42 +16,54 @@ HAL process instead:
 
 Change-Id: Ifae404ea543013b5fb2b8f6dc809a1b5f54339d3
 ---
- bluetooth/audio/aidl/default/Android.bp | 20 ++++++++++++++++++++
+ bluetooth/audio/aidl/default/Android.bp | 25 +++++++++++++++++--------
  bluetooth/audio/flags/Android.bp        |  2 +-
  bluetooth/audio/utils/Android.bp        |  4 ++--
- 3 files changed, 23 insertions(+), 3 deletions(-)
+ 3 files changed, 20 insertions(+), 11 deletions(-)
 
 diff --git a/bluetooth/audio/aidl/default/Android.bp b/bluetooth/audio/aidl/default/Android.bp
-index c2cc681..54527e4 100644
+index c2cc681..83dcc76 100644
 --- a/bluetooth/audio/aidl/default/Android.bp
 +++ b/bluetooth/audio/aidl/default/Android.bp
-@@ -7,6 +7,26 @@ package {
+@@ -7,14 +7,10 @@ package {
      default_applicable_licenses: ["hardware_interfaces_license"],
  }
  
+-cc_library_shared {
+-    name: "android.hardware.bluetooth.audio-impl",
+-    vendor: true,
+-    vintf_fragments: ["bluetooth_audio.xml"],
+-    defaults: [
+-        "aconfig_lib_cc_static_link.defaults",
+-        "latest_android_hardware_bluetooth_audio_ndk_shared",
+-    ],
 +// The provider's sources without service.cpp, for a provider hosted by a system-side audio HAL
 +// process (it has to live in the same process as the audio module that reads its sessions).
 +filegroup {
 +    name: "android.hardware.bluetooth.audio-impl_srcs",
-+    srcs: [
-+        "BluetoothAudioProvider.cpp",
-+        "BluetoothAudioProviderFactory.cpp",
-+        "A2dpOffloadAudioProvider.cpp",
-+        "A2dpOffloadCodecAac.cpp",
-+        "A2dpOffloadCodecFactory.cpp",
-+        "A2dpOffloadCodecSbc.cpp",
-+        "A2dpSoftwareAudioProvider.cpp",
-+        "HearingAidAudioProvider.cpp",
-+        "HfpOffloadAudioProvider.cpp",
-+        "HfpSoftwareAudioProvider.cpp",
-+        "LeAudioOffloadAudioProvider.cpp",
-+        "LeAudioSoftwareAudioProvider.cpp",
+     srcs: [
+         "BluetoothAudioProvider.cpp",
+         "BluetoothAudioProviderFactory.cpp",
+@@ -28,6 +24,19 @@ cc_library_shared {
+         "HfpSoftwareAudioProvider.cpp",
+         "LeAudioOffloadAudioProvider.cpp",
+         "LeAudioSoftwareAudioProvider.cpp",
 +    ],
 +}
 +
- cc_library_shared {
-     name: "android.hardware.bluetooth.audio-impl",
-     vendor: true,
++cc_library_shared {
++    name: "android.hardware.bluetooth.audio-impl",
++    vendor: true,
++    vintf_fragments: ["bluetooth_audio.xml"],
++    defaults: [
++        "aconfig_lib_cc_static_link.defaults",
++        "latest_android_hardware_bluetooth_audio_ndk_shared",
++    ],
++    srcs: [
++        ":android.hardware.bluetooth.audio-impl_srcs",
+         "service.cpp",
+     ],
+     export_include_dirs: ["."],
 diff --git a/bluetooth/audio/flags/Android.bp b/bluetooth/audio/flags/Android.bp
 index c3c8cf5..2e84fd0 100644
 --- a/bluetooth/audio/flags/Android.bp
@@ -87,5 +99,5 @@ index 4e24760..9fe83d8 100644
      srcs: [
          "aidl_session/BluetoothAudioCodecs.cpp",
 -- 
-2.43.0
+2.50.1 (Apple Git-155)
 

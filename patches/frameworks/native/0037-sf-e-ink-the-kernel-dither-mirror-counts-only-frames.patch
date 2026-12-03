@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:05:11 +0100
+Subject: [PATCH 37/37] sf: e-ink: the kernel-dither mirror counts only frames
+ the composer commits
+
+The render pass keeps a mirror of the kernel's dither type (a GC16 reuses
+the type of the update before it) and updated it on every composition for
+the panel, except while the panel was held. The composer commits only a
+composite with new layer buffers, or one with its one-shot armed: a
+bufferless repaint never reaches the panel (docs/lessons-learned.md,
+section 7), yet it moved the mirror. HiBreakParts repaints that way after
+every app's mode change and every temperature band change, so switching to
+a reader marked the kernel as 16-level while the panel's last update was
+still a 1-bit DU, and the next page GC16 was rendered in 16 levels for a
+kernel that dithers it to 1 bit.
+
+EinkMotion now tells Output whether the composite has new buffers
+(setEinkNewContent, from the damage it measures anyway); the mirror moves
+only for those, or when the one-shot is armed. Without EinkMotion every
+composition counts, as before. The composer's own idle recommits stay
+invisible to SurfaceFlinger.
+
+Checked on the Mac (settings code with stand-ins for the property area):
+with content on every frame the results are identical to before over
+200,000 random property sequences; DU frame, then a bufferless repaint in
+HD, then a page GC16 now renders the GC16 1-bit (was 16 levels).
+---
+ .../include/compositionengine/impl/Output.h       |  4 ++++
+ .../CompositionEngine/src/Output.cpp              | 15 ++++++++++++++-
+ .../surfaceflinger/DisplayHardware/EinkMotion.cpp |  3 +++
+ 3 files changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index b12cfdb..3c67ee9 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -152,6 +152,10 @@ protected:
+ public:
+     // E-ink: the input method is on screen (EinkMotion, for debug.sf.eink.fast_full).
+     static void setEinkImeVisible(bool visible);
++    // E-ink: the panel's next composition has layers with new buffers (EinkMotion). The composer
++    // commits only those, or one with its one-shot armed: only those reach the panel, and only
++    // those move the mirror of the kernel's dither type.
++    static void setEinkNewContent(bool newContent);
+     // E-ink: the panel's page tracking for the next composition (EinkMotion), its
+     // renderengine::EinkSettings::track: 0 = none, 1 = keep, 2 = measure, 3 = forget.
+     static void setEinkPageTracking(int32_t track);
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 242ec39..37fff4d 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1665,6 +1665,9 @@ EinkTunables loadEinkTunables() {
+ 
+ // The in-process keyboard state from EinkMotion (Output::setEinkImeVisible).
+ std::atomic<bool> sEinkImeVisible{false};
++// The next composition has layers with new buffers (Output::setEinkNewContent). True until
++// EinkMotion says otherwise: without it every composition counts, as before.
++std::atomic<bool> sEinkNewContent{true};
+ // The panel's page tracking for the next composition, from EinkMotion
+ // (Output::setEinkPageTracking, renderengine::EinkSettings::track).
+ std::atomic<int32_t> sEinkPageTracking{0};
+@@ -1802,7 +1805,13 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+             s.mode = 0;
+         }
+     }
+-    if (trackKernelDither && !sCommitDisabled) {
++    // Only a picture the composer commits reaches the kernel: not while the panel is held, and
++    // not a repaint without new buffers unless the one-shot is armed (docs/lessons-learned.md,
++    // section 7). A settle, a page or a hold's release arms it; the bufferless repaints after an
++    // app's mode or band change don't, and used to count as an update in the new mode.
++    const bool commits = !sCommitDisabled &&
++            (sForceMode != 0 || sEinkNewContent.load(std::memory_order_relaxed));
++    if (trackKernelDither && commits) {
+         switch (effectiveMode) {
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4: // HD, GL16 (Y4/none)
+             case 0xb3: case 0x11:                                            // whole-panel A2
+@@ -1887,6 +1896,10 @@ void Output::setEinkImeVisible(bool visible) {
+     sEinkImeVisible.store(visible, std::memory_order_relaxed);
+ }
+ 
++void Output::setEinkNewContent(bool newContent) {
++    sEinkNewContent.store(newContent, std::memory_order_relaxed);
++}
++
+ void Output::setEinkPageTracking(int32_t track) {
+     sEinkPageTracking.store(track, std::memory_order_relaxed);
+ }
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index bf1c4dc..4e0ee65 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -589,6 +589,9 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     // (typing) and the cheap one otherwise (scrolling): debug.sf.eink.fast_full. In-process: it
+     // was the property vendor.xrz.hibreak_ime_visible, an IPC with every keyboard change.
+     compositionengine::impl::Output::setEinkImeVisible(imeVisible);
++    // Whether the composer commits this composite at all (it skips one without new buffers unless
++    // a one-shot is armed): for the render pass's mirror of the kernel's dither type.
++    compositionengine::impl::Output::setEinkNewContent(damage > 0.f);
+     if (mFrozen) {
+         // A finger or the keyboard during a held page turn: that is interaction, show it FAST.
+         if (mFreezeForTurn && (mConfig.touchDown || (mConfig.ime && imeVisible))) {
+-- 
+2.50.1 (Apple Git-155)
+

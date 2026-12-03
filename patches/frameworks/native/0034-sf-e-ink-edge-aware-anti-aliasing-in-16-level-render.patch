@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000034 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 18:55:00 +0100
+Subject: [PATCH 34/34] sf: e-ink: edge-aware anti-aliasing and paper-white
+ clipping in 16-level render pass
+
+In the 16-level pass (Default's A2 greys and Reading's HD/GC16):
+- Default debug.sf.eink.white16_x1000 to 995 (was 1000): EinkPalette.PAPER
+  (0xFFFEFEFE = 254/255 = 0.9961) maps cleanly to pure white 250 with 0
+  stray level-12 dots while keeping light surfaces (#F5F5F5, #EFEAE2,
+  #D9FDD3) distinct.
+- Add debug.sf.eink.edge_nodither (default 1): replace the 2D blue-noise
+  threshold with fixed 0.5 on steep interior edge pixels (spread > 0.30..0.55,
+  strictly between local lo and hi), eliminating blue-noise speckling along
+  glyph edges while keeping full blue-noise dithering on flat fills, cards,
+  and smooth photo gradients.
+- Add debug.sf.eink.edge_trim_x1000 (default 80): trim the faint outer/inner
+  8% AA fringe in local [lo, hi] space before pow(t, gamma16), keeping
+  nearby flat backgrounds (#EFEAE2 next to text) completely untouched.
+- Cover the 1-px neighbor reach in einkDamagePadding() when edge_nodither or
+  edge_trim is active.
+---
+ .../include/renderengine/DisplaySettings.h    |  9 ++-
+ libs/renderengine/skia/SkiaRenderEngine.cpp   | 60 +++++++++++++++----
+ .../CompositionEngine/src/Output.cpp          | 21 +++++--
+ 3 files changed, 71 insertions(+), 19 deletions(-)
+
+diff --git a/libs/renderengine/include/renderengine/DisplaySettings.h b/libs/renderengine/include/renderengine/DisplaySettings.h
+index 7c9b412..9e1f2a3 100644
+--- a/libs/renderengine/include/renderengine/DisplaySettings.h
++++ b/libs/renderengine/include/renderengine/DisplaySettings.h
+@@ -122,10 +122,14 @@ struct DisplaySettings {
+     // Identity for HD/CLEAN; for greys in FAST (A2) a map measured on the panel skips levels
+     // that A2's proportional drives don't reach reliably.
+     uint64_t einkLevelMap = 0xFEDCBA9876543210ull;
+-    // Upper white point of einkMode 2 (1.0 preserves light UI surfaces instead of clipping >= 0.96
+-    // to white) and darkening drop for its 1-px flat-to-flat light-step contour (0 = off).
+-    float einkWhite16 = 1.f;
++    // Upper white point of einkMode 2 (0.995 clips PAPER 0xFEFEFE to white while keeping
++    // #F5F5F5 and #EFEAE2 distinct) and darkening drop for its 1-px light-step contour (0 = off).
++    float einkWhite16 = 0.995f;
+     float einkContour16 = 0.30f;
++    // Edge-aware anti-aliasing in einkMode 2: suppress blue-noise dithering on steep
++    // high-contrast edges and trim faint outer/inner AA fringes before gamma.
++    bool einkEdgeNoDither = true;
++    float einkEdgeTrim = 0.08f;
+     float einkMinTone = 1.f;
+     bool einkKnock = true;
+     bool einkInvert = false;
+@@ -204,6 +208,7 @@ static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings&
+             lhs.einkCrush == rhs.einkCrush && lhs.einkGamma == rhs.einkGamma &&
+             lhs.einkGamma16 == rhs.einkGamma16 && lhs.einkLevelMap == rhs.einkLevelMap &&
+             lhs.einkWhite16 == rhs.einkWhite16 && lhs.einkContour16 == rhs.einkContour16 &&
++            lhs.einkEdgeNoDither == rhs.einkEdgeNoDither && lhs.einkEdgeTrim == rhs.einkEdgeTrim &&
+             lhs.einkMinTone == rhs.einkMinTone &&
+             lhs.einkKnock == rhs.einkKnock && lhs.einkInvert == rhs.einkInvert &&
+             lhs.einkOffscreen == rhs.einkOffscreen && lhs.einkTrack == rhs.einkTrack;
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index 2c99099..3d8f4a1 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -962,6 +962,9 @@ static const char* const kEinkRenderHdSkSL = R"(
+     uniform float cdrop;
+     uniform float contourLo;
+     uniform float contourHi;
++    uniform float edgeNoDither;
++    uniform float edgeTrim;
++    uniform float edgeTrimInv;
+     uniform half3 lumaW;
+     uniform half lumaB;
+     // Output value per step (DisplaySettings::einkLevelMap): 0 for level 0, 250/255 for level 15
+@@ -977,28 +980,57 @@ static const char* const kEinkRenderHdSkSL = R"(
+     half4 main(float2 xy) {
+         half l = luma(xy);
+         half t = saturate((l - 0.04) * invSpan);
+-        if (t > 0.0 && t < 1.0) t = pow(t, gamma16);
+-        // The contour needs a lighter neighbour (nmax <= 1) at least c0 above this pixel, below
+-        // cmax above it and at least clight: never on paper (l > 1 - c0) or on text and dark fills
+-        // (l <= clight - cmax), most of a page, which then skips the 4 reads (margins for half).
+-        if (cdrop > 0.0 && l > contourLo && l < contourHi) {
++        // Pure black and white (~85% of a page, including EinkPalette.PAPER 0xFEFEFE) skip
++        // neighbor reads, noise fetch, pow, and LUT lookup entirely.
++        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
++        if (t >= 1.0 && (cdrop <= 0.0 || l >= contourHi)) return half4(pv3.w, pv3.w, pv3.w, 1.0);
++        half edge = 0.0;
++        half nmax = l;
++        half nmin = l;
++        bool wantContour = cdrop > 0.0 && l > contourLo && l < contourHi;
++        bool wantEdge = edgeNoDither > 0.5 || edgeTrim > 0.0;
++        if (wantContour || wantEdge) {
+             half n0 = luma(xy + float2(1.0, 0.0));
+             half n1 = luma(xy - float2(1.0, 0.0));
+             half n2 = luma(xy + float2(0.0, 1.0));
+             half n3 = luma(xy - float2(0.0, 1.0));
+-            half nmax = max(max(n0, n1), max(n2, n3));
+-            half nmin = min(min(n0, n1), min(n2, n3));
++            nmax = max(max(n0, n1), max(n2, n3));
++            nmin = min(min(n0, n1), min(n2, n3));
++            if (wantEdge) {
++                half lo = min(nmin, l);
++                half hi = max(nmax, l);
++                half spread = hi - lo;
++                if (spread > 0.30) {
++                    half s = smoothstep(0.30, 0.55, spread);
++                    // Only interior edge pixels (strictly between dark stroke lo and light bg hi)
++                    // are anti-aliased fringes; flat backgrounds (e.g. #EFEAE2 next to text) have
++                    // hi == l (or lo == l) and keep their normal tone and dither.
++                    if (edgeTrim > 0.0 && l > lo && l < hi) {
++                        half u = (l - lo) / spread;
++                        half uTrim = saturate((u - edgeTrim) * edgeTrimInv);
++                        half lClean = mix(l, lo + uTrim * spread, s);
++                        t = saturate((lClean - 0.04) * invSpan);
++                        if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
++                        if (t >= 1.0 && !wantContour) return half4(pv3.w, pv3.w, pv3.w, 1.0);
++                    }
++                    if (edgeNoDither > 0.5 && l > lo + 0.005 && l < hi - 0.005) {
++                        edge = s;
++                    }
++                }
++            }
++        }
++        if (t > 0.0 && t < 1.0) t = pow(t, gamma16);
++        if (wantContour) {
+             half diff = nmax - l;
+             // 1-px contour on flat-to-flat light steps (bubbles, cards, doodles, keys);
+             // (l - nmin) < diff * 0.5 keeps it off smooth photo gradients and AA text fringes.
+             if (diff >= c0 && diff < cmax && nmax >= clight && (l - nmin) < diff * 0.5) {
+                 t = min(t, max(0.25, t - cdrop));
+             }
+         }
+-        // Pure black and white (~80% of a page) skip noise fetch and LUT lookup entirely.
+         if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+         if (t >= 1.0) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+-        half th = (noise.eval(xy).r * 255.0 + 0.5) / 256.0;
++        half th = edge >= 1.0 ? 0.5 : mix((noise.eval(xy).r * 255.0 + 0.5) / 256.0, 0.5, edge);
+         half q = clamp(floor(t * 15.0 + th), 0.0, 15.0);
+         half4 row;
+         half base;
+@@ -1062,6 +1091,10 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+                 std::max(0.f, std::min(1.f, display.einkContour16));
+         builder.uniform("contourLo") = display.einkContourLight - display.einkContourMax - 0.004f;
+         builder.uniform("contourHi") = 1.004f - display.einkContour0;
++        const float edgeTrim = std::max(0.f, std::min(0.45f, display.einkEdgeTrim));
++        builder.uniform("edgeNoDither") = display.einkEdgeNoDither ? 1.f : 0.f;
++        builder.uniform("edgeTrim") = edgeTrim;
++        builder.uniform("edgeTrimInv") = 1.f / std::max(1.f - 2.f * edgeTrim, 0.01f);
+         float pv[16];
+         for (int k = 0; k < 16; k++) {
+             const uint32_t level = static_cast<uint32_t>((display.einkLevelMap >> (4 * k)) & 0xFu);
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 2125a3b..5c8d7e2 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1580,8 +1580,10 @@ struct EinkEnhance {
+     // Panel level for each of the 16 steps of the 16-level version, 4 bits each (step k in
+     // bits 4k..4k+3); identity except for greys in FAST.
+     uint64_t levelMap = 0xFEDCBA9876543210ull;
+-    float white16 = 1.f;
++    float white16 = 0.995f;
+     float contour16 = 0.30f;
++    bool edgeNoDither = true;
++    float edgeTrim = 0.08f;
+     float minTone = 1.f;
+     bool knock = true;
+     bool invert = false;
+@@ -1641,7 +1643,9 @@ struct EinkTunables {
+     float contour16 = 0.30f;
+     float gamma = 2.0f;
+     float gamma16 = 2.4f;
+-    float white16 = 1.f;
++    float white16 = 0.995f;
++    bool edgeNoDither = true;
++    float edgeTrim = 0.08f;
+     float gammaFast = 1.35f;
+     uint64_t levelMapFast = 0xFEDCBA9876543210ull;
+     float minTone = 1.f;
+@@ -1680,10 +1684,13 @@ EinkTunables loadEinkTunables() {
+             : 0.f;
+     t.gamma = einkProp("debug.sf.eink.gamma_x100", 200u, 100.f);
+     t.gamma16 = einkProp("debug.sf.eink.gamma16_x100", 240u, 100.f);
+-    // Upper white point of the 16-level pass: 1.0 keeps light UI surfaces (#F5F5F5,
+-    // #EFEAE2, #D9FDD3) distinct from white instead of clipping >= 0.96 to white.
++    // Upper white point of the 16-level pass: 0.995 clips PAPER (0xFEFEFE) cleanly to white
++    // while keeping light UI surfaces (#F5F5F5, #EFEAE2, #D9FDD3) distinct from white.
+     t.white16 =
+-            std::max(0.5f, std::min(1.f, einkProp("debug.sf.eink.white16_x1000", 1000u, 1000.f)));
++            std::max(0.5f, std::min(1.f, einkProp("debug.sf.eink.white16_x1000", 995u, 1000.f)));
++    t.edgeNoDither = base::GetBoolProperty("debug.sf.eink.edge_nodither", true);
++    t.edgeTrim =
++            std::max(0.f, std::min(0.45f, einkProp("debug.sf.eink.edge_trim_x1000", 80u, 1000.f)));
+     // Greys in FAST, measured per temperature band: HiBreakParts publishes the band's curve and
+     // map (vendor.xrz.hibreak_fast_gamma_x100 / _fast_levels) from the battery temperature, one
+     // of the two the kernel picks its waveform by. The debug properties override them for the
+@@ -1840,6 +1847,8 @@ EinkEnhance getEinkEnhance(bool trackKernelDither) {
+         c.gamma16 = fastGreys ? t.gammaFast : t.gamma16;
+         c.levelMap = fastGreys ? t.levelMapFast : 0xFEDCBA9876543210ull;
+         c.white16 = t.white16;
++        c.edgeNoDither = t.edgeNoDither;
++        c.edgeTrim = t.edgeTrim;
+         c.minTone = t.minTone;
+         c.knock = t.knock;
+         c.invert = sInvert;
+@@ -1898,7 +1907,7 @@ int32_t einkDamagePadding(const EinkEnhance& e) {
+     float reach = 0.f;
+     if (e.render >= 3) {
+         reach = e.mode == 0 ? 3.f * e.radius
+-                            : (e.mode >= 2 && e.contour16 > 0.f ? 1.f : 0.f);
++                            : (e.mode >= 2 && (e.contour16 > 0.f || e.edgeNoDither || e.edgeTrim > 0.f) ? 1.f : 0.f);
+     }
+     // Bounded: the radius comes from a property, and the padded rectangle must not overflow.
+     return reach > 0.f ? std::min(64, static_cast<int32_t>(std::ceil(std::min(reach, 63.f))) + 1)
+@@ -1986,6 +1995,8 @@ void Output::applyEinkEnhance(renderengine::DisplaySettings& settings, bool trac
+     settings.einkLevelMap = eink.levelMap;
+     settings.einkWhite16 = eink.white16;
+     settings.einkContour16 = eink.contour16;
++    settings.einkEdgeNoDither = eink.edgeNoDither;
++    settings.einkEdgeTrim = eink.edgeTrim;
+     settings.einkMinTone = eink.minTone;
+     settings.einkKnock = eink.knock;
+     settings.einkInvert = eink.invert;
+-- 
+2.50.1 (Apple Git-155)

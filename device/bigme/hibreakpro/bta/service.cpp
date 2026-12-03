@@ -22,6 +22,7 @@
 #define LOG_TAG "HiBreakBtAudio"
 
 #include <signal.h>
+#include <unistd.h>
 
 #include <string>
 
@@ -45,21 +46,34 @@ int main() {
     ABinderProcess_setThreadPoolMaxThreadCount(4);
     ABinderProcess_startThreadPool();
 
-    // The provider first: the Bluetooth stack looks for it when it starts.
+    // The provider first: the Bluetooth stack looks for it when it starts. Retry briefly on
+    // transient early_hal startup failures so init does not back off 5 s while audioserver starts.
     auto provider = ::ndk::SharedRefBase::make<BluetoothAudioProviderFactory>();
     const std::string providerName =
             std::string() + BluetoothAudioProviderFactory::descriptor + "/default";
-    if (AServiceManager_addService(provider->asBinder().get(), providerName.c_str()) !=
-        STATUS_OK) {
-        ALOGE("could not register %s", providerName.c_str());
+    binder_status_t providerStatus = STATUS_UNKNOWN_ERROR;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        providerStatus =
+                AServiceManager_addService(provider->asBinder().get(), providerName.c_str());
+        if (providerStatus == STATUS_OK) break;
+        usleep(100 * 1000);
+    }
+    if (providerStatus != STATUS_OK) {
+        ALOGE("could not register %s (status=%d)", providerName.c_str(), providerStatus);
         return 1;
     }
 
     // The module name is what AudioFlinger asks for ("sysbta" from our policy file); the factory
     // opens /system/lib64/hw/audio.<name>.default.so. The vendor's factory doesn't know it.
     sp<IDevicesFactory> factory = new DevicesFactory();
-    if (factory->registerAsService("sysbta") != OK) {
-        ALOGE("could not register IDevicesFactory/sysbta");
+    ::android::status_t factoryStatus = ::android::UNKNOWN_ERROR;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        factoryStatus = factory->registerAsService("sysbta");
+        if (factoryStatus == OK) break;
+        usleep(100 * 1000);
+    }
+    if (factoryStatus != OK) {
+        ALOGE("could not register IDevicesFactory/sysbta (status=%d)", factoryStatus);
         return 1;
     }
     ALOGI("Bluetooth audio provider and IDevicesFactory/sysbta registered");

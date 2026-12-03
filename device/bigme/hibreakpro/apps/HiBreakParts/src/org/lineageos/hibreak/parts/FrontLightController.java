@@ -3,7 +3,9 @@
  */
 package org.lineageos.hibreak.parts;
 
+import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -20,6 +22,7 @@ import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemProperties;
 import android.os.SystemClock;
+import android.os.UserHandle;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
@@ -85,6 +88,7 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
     private static final long LUX_TICK_MS = 200;
     /** Auto mode changes the light in small steps instead of jumping. */
     private static final long RAMP_STEP_MS = 40;
+    private static final float MAX_LUX = 1_000_000f;
 
     private final Context mContext;
     private final Handler mHandler;
@@ -93,6 +97,9 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
     private SensorManager mSensorManager;
     private Sensor mLightSensor;
     private boolean mSensorRegistered;
+    private boolean mEnabled = true;
+    private int mWarmth = Keys.DEFAULT_WARMTH;
+    private boolean mAutoMode;
     /**
      * Smoothed ambient light, or < 0 before the first reading. Kept across screen-off, so auto
      * mode has a value at once when the screen comes on (the sensor reports on change only).
@@ -136,9 +143,13 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
         // Asleep/awake: the display events alone don't tell, see the class comment.
         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_SWITCHED);
         mContext.registerReceiver(new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                if (Intent.ACTION_USER_SWITCHED.equals(intent.getAction())) {
+                    refreshSettings();
+                }
                 update();
             }
         }, filter, null, mHandler, Context.RECEIVER_NOT_EXPORTED);
@@ -153,17 +164,22 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
         ContentObserver observer = new ContentObserver(mHandler) {
             @Override
             public void onChange(boolean selfChange) {
+                refreshSettings();
                 update();
             }
         };
-        mContext.getContentResolver().registerContentObserver(
+        ContentResolver cr = mContext.getContentResolver();
+        cr.registerContentObserver(
                 Settings.System.getUriFor(Keys.FRONTLIGHT_WARMTH), false, observer);
-        mContext.getContentResolver().registerContentObserver(
+        cr.registerContentObserver(
                 Settings.System.getUriFor(Keys.FRONTLIGHT_ENABLED), false, observer);
-        mContext.getContentResolver().registerContentObserver(
+        cr.registerContentObserver(
                 Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS_MODE), false,
-                observer);
-        mHandler.post(this::update);
+                observer, UserHandle.USER_ALL);
+        mHandler.post(() -> {
+            refreshSettings();
+            update();
+        });
     }
 
     @Override
@@ -183,7 +199,7 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
                 || !Float.isFinite(event.values[0])) {
             return;
         }
-        float newLux = Math.max(0f, event.values[0]);
+        float newLux = Math.max(0f, Math.min(MAX_LUX, event.values[0]));
         long now = SystemClock.uptimeMillis();
         if (mLux < 0f || mFreshSensor) {
             // First reading after the screen came on: use it as it is.
@@ -215,9 +231,11 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
         }
         long tc = mRawLux < mLux ? LUX_DARKER_MS : LUX_BRIGHTER_MS;
         double k = 1.0 - Math.exp(-dt / (double) tc);
-        double cur = Math.log1p(mLux);
-        cur += (Math.log1p(mRawLux) - cur) * k;
-        mLux = (float) Math.expm1(cur);
+        double cur = Math.log1p(Math.max(0f, Math.min(MAX_LUX, mLux)));
+        double target = Math.log1p(Math.max(0f, Math.min(MAX_LUX, mRawLux)));
+        cur += (target - cur) * k;
+        float next = (float) Math.expm1(cur);
+        mLux = Float.isFinite(next) ? Math.max(0f, Math.min(MAX_LUX, next)) : mRawLux;
         if (Math.abs(Math.log1p(mRawLux) - Math.log1p(mLux)) <= 0.02) {
             mLux = mRawLux;
         }
@@ -248,10 +266,15 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
         return Math.max(0, Math.min(100, w));
     }
 
-    private boolean isAutoMode() {
-        return mLightSensor != null && Settings.System.getInt(mContext.getContentResolver(),
+    private void refreshSettings() {
+        ContentResolver cr = mContext.getContentResolver();
+        mEnabled = Settings.System.getInt(cr, Keys.FRONTLIGHT_ENABLED, 1) != 0;
+        int w = Settings.System.getInt(cr, Keys.FRONTLIGHT_WARMTH, Keys.DEFAULT_WARMTH);
+        mWarmth = Math.max(0, Math.min(100, w));
+        int userId = ActivityManager.getCurrentUser();
+        mAutoMode = Settings.System.getIntForUser(cr,
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
-                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL, userId)
                 == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC;
     }
 
@@ -270,11 +293,9 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
 
     private void update() {
         Display display = mDisplayManager.getDisplay(Display.DEFAULT_DISPLAY);
-        boolean enabled = Settings.System.getInt(mContext.getContentResolver(),
-                Keys.FRONTLIGHT_ENABLED, 1) != 0;
-        boolean on = enabled && display != null && display.getState() == Display.STATE_ON
+        boolean on = mEnabled && display != null && display.getState() == Display.STATE_ON
                 && mPowerManager.isInteractive();
-        boolean auto = isAutoMode();
+        boolean auto = mLightSensor != null && mAutoMode;
         if (mWasAuto && !auto) {
             // Out of auto mode: the last reading may be hours old when auto comes back, and the
             // sensor reports on change only. Until its first reading, auto is as manual.
@@ -282,10 +303,10 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
             mRawLux = -1f;
         }
         mWasAuto = auto;
-        setSensorEnabled(on && auto);
 
         int level = 0;
         boolean sliderChanged = false;
+        boolean wantSensor = false;
         if (on) {
             BrightnessInfo info = display.getBrightnessInfo();
             if (info == null || !Float.isFinite(info.brightness)
@@ -295,6 +316,7 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
                     || info.brightness < 0f) {
                 // No brightness to go by for a moment (the display changing state): the light
                 // stays as it is instead of going off and on again.
+                setSensorEnabled(auto && (mLastSlider < 0f || mLastSlider > 0.01f));
                 return;
             }
             // Slider position (perceptual, 0..1), not the linear brightness: the linear value
@@ -305,7 +327,8 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
                     / (float) BrightnessUtils.GAMMA_SPACE_MAX;
             pos = Float.isFinite(pos) ? Math.max(0f, Math.min(1f, pos)) : 0f;
             sliderChanged = mLastSlider >= 0f && Math.abs(pos - mLastSlider) > 0.002f;
-            mLastSlider = pos;
+            if (sliderChanged || mLastSlider < 0f) mLastSlider = pos;
+            wantSensor = auto && pos > 0.01f;
             if (pos > 0.01f) {
                 // Bottom of the slider = off; then 1..MAX on a gentle curve, so the lower
                 // half still has the dim levels needed for reading in the dark.
@@ -321,6 +344,7 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
                         + (auto ? ", auto, lux " + Math.round(mLux) : "") + ")");
             }
         }
+        setSensorEnabled(wantSensor);
 
         boolean wasOn = mWasOn;
         mWasOn = on;
@@ -328,7 +352,8 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
             // Auto mode: move there in steps. Small ambient-light changes wait, so the light
             // doesn't wander, but never block turning on from 0 or turning off to 0.
             // The current level is applied again in case the warmth changed.
-            if (level > 0 && mTarget > 0 && Math.abs(level - mTarget) < 3) {
+            int deadband = Math.max(1, Math.min(3, mTarget / 10));
+            if (level > 0 && mTarget > 0 && Math.abs(level - mTarget) < deadband) {
                 apply(mLevel);
                 return;
             }
@@ -404,7 +429,7 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
 
     private void apply(int level) {
         mLevel = level;
-        int warmth = getWarmth(mContext);
+        int warmth = mWarmth;
         // Both channels at full level in the middle, one channel fading out towards either end.
         int cold = Math.round(level * Math.min(1f, (100 - warmth) / 50f));
         int warm = Math.round(level * Math.min(1f, warmth / 50f));

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000034 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 18:55:00 +0100
+Subject: [PATCH 34/34] hwui: e-ink grid-fitted anti-aliased glyphs
+ (debug.hwui.eink_glyphs=4)
+
+Mode 2 rasterises 1-bit monochrome glyphs with FreeType autohinting and
+whole-pixel origins. Mode 0 leaves unhinted subpixel-positioned AA glyphs,
+which make straight vertical stems span fractional pixels and get speckled
+by blue-noise dithering on the panel.
+
+Add mode 4: FreeType full autohinting + whole-pixel origins with Skia's
+grayscale kAntiAlias edging (and avoid emboldening outside mode 3). This
+keeps vertical and horizontal stems integer-aligned and solid black while
+anti-aliasing curves and diagonals cleanly.
+---
+ libs/hwui/Properties.h         |  3 ++-
+ libs/hwui/hwui/DrawTextFunctor.h | 10 ++++++----
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/libs/hwui/Properties.h b/libs/hwui/Properties.h
+index dcbbcad6..a1b2c3d4 100644
+--- a/libs/hwui/Properties.h
++++ b/libs/hwui/Properties.h
+@@ -319,7 +319,8 @@ public:
+     }
+     // E-ink glyph rendering (debug.hwui.eink_glyphs), with einkText: 0 = anti-aliased as usual,
+     // 1 = 1-bit glyphs, 2 = 1-bit glyphs grid-fitted by FreeType's autohinter (every stem a
+-    // whole number of pixels: even strokes on a black-and-white panel), 3 = as 2 in fake bold.
++    // whole number of pixels: even strokes on a black-and-white panel), 3 = as 2 in fake bold,
++    // 4 = anti-aliased glyphs grid-fitted by FreeType's autohinter (integer stems, smooth curves).
+     static int getEinkGlyphs() {
+         ensureEinkLoaded();
+         return sEinkGlyphs.load(std::memory_order_relaxed);
+diff --git a/libs/hwui/hwui/DrawTextFunctor.h b/libs/hwui/hwui/DrawTextFunctor.h
+index 1aec93a7..b2c3d4e5 100644
+--- a/libs/hwui/hwui/DrawTextFunctor.h
++++ b/libs/hwui/hwui/DrawTextFunctor.h
+@@ -162,15 +162,16 @@ static std::optional<SkColor4f> snapTextColorForEink(const Paint& paint) {
+ 
+ // E-ink glyphs (Properties::getEinkGlyphs()): rasterised straight to black and white instead of
+ // anti-aliased and thresholded later (which leaves stems 2 or 3 px wide at random, blotchy).
+-// With the autohinter every stem and bar lands on whole pixels, so equal strokes stay equal.
+-// Glyph origins on whole pixels too (no subpixel positioning): hinted shapes need it.
++// With the autohinter every stem and bar lands on whole pixels, so equal strokes stay equal;
++// mode 4 keeps grayscale anti-aliasing for curves and diagonals while keeping stems integer-aligned.
++// Glyph origins on whole pixels too (no subpixel positioning): hinted shapes need it.
+ static void applyEinkGlyphs(Paint* p, int mode) {
+     SkFont& font = p->getSkFont();
+-    font.setEdging(SkFont::Edging::kAlias);
++    font.setEdging(mode == 4 ? SkFont::Edging::kAntiAlias : SkFont::Edging::kAlias);
+     font.setSubpixel(false);
+     font.setHinting(mode >= 2 ? SkFontHinting::kFull : SkFontHinting::kNone);
+     font.setForceAutoHinting(mode >= 2);
+-    if (mode >= 3) font.setEmbolden(true);
++    if (mode == 3) font.setEmbolden(true);
+ }
+ 
+ class DrawTextFunctor {
+-- 
+2.50.1 (Apple Git-155)

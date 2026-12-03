@@ -15,35 +15,49 @@ rm -rf "$D.old"
 mkdir -p "$D"
 echo "start uptime=$(cat /proc/uptime)" > "$D/status"
 
-# Bigger in-memory log buffers, so `adb logcat -d` from the host still has the early boot. logd
-# fills them up over the uptime and keeps them: 8 MB each (16 MB was ~100 MB of logd memory over
-# the eight buffers by the end of a long uptime).
-logcat -b all -G 8M 2>/dev/null
-# 2 x 1 MB of rotated logcat (was 3 x 1.5 MB): with the previous boot's copy this stays near 5 MB
-# of the 32 MB /metadata.
+# Wait briefly for logd's reader socket so early logcat doesn't fail on startup.
+w=0
+while [ ! -S /dev/socket/logdr ] && [ "$w" -lt 25 ]; do
+    sleep 0.2
+    w=$((w + 1))
+done
+
+# Grow only main/system/crash buffers (4 MB each, ~12 MB total instead of ~64 MB across all 8).
+logcat -b main,system,crash -G 4M 2>/dev/null
+# 2 x 1 MB of rotated logcat: with the previous boot's copy this stays near 5 MB of 32 MB /metadata.
 logcat -b all -v threadtime -f "$D/logcat.txt" -r 1024 -n 1 &
 LOGCAT=$!
 
-n=0
-while [ $((n * 15)) -lt $RUN_SECONDS ]; do
+snapshot() {
     dmesg > "$D/dmesg.txt" 2>&1
     getprop > "$D/props.txt" 2>&1
     ps -AZ > "$D/ps.txt" 2>&1
+}
+
+snapshot
+n=0
+while [ $((n * 15)) -lt $RUN_SECONDS ]; do
+    # Avoid wearing /metadata flash every 15 s: snapshot at t=0, t=30 s, t=120 s, and at exit.
+    if [ "$n" -eq 2 ] || [ "$n" -eq 8 ]; then
+        snapshot
+    fi
     echo "loop $n uptime=$(cat /proc/uptime)" >> "$D/status"
-    # Debug builds: allow `adb root` only when explicitly armed via /metadata/hbdebug.adbroot.
+    # Debug builds: one-shot `adb root` when explicitly armed via /metadata/hbdebug.adbroot.
     if [ -z "$ADBROOT_DONE" ] && [ -e /metadata/hbdebug.adbroot ] && [ -d /data/adbroot ]; then
-        echo 1 > /data/adbroot/enabled && setprop ctl.restart adb_root && ADBROOT_DONE=1
+        if echo 1 > /data/adbroot/enabled && setprop ctl.restart adb_root; then
+            ADBROOT_DONE=1
+            rm -f /metadata/hbdebug.adbroot
+        fi
         echo "adb root enabled: $ADBROOT_DONE" >> "$D/status"
     fi
     n=$((n + 1))
     sleep 15
 done
 
-dmesg > "$D/dmesg.txt" 2>&1
-kill $LOGCAT
+snapshot
+kill "$LOGCAT" 2>/dev/null || true
 wait "$LOGCAT" 2>/dev/null || true
 echo "done uptime=$(cat /proc/uptime)" >> "$D/status"
-sync
 
 if [ -e /metadata/hbdebug.reboot ]; then
     rm -f /metadata/hbdebug.reboot

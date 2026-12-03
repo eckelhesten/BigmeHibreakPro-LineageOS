@@ -19,13 +19,20 @@ import io
 import os
 import sys
 import tempfile
+import zlib
 
-# (offset_in_Image, original_bytes, patched_bytes, description)
+# ARM64 Linux kernel Image header magic at offset 0x38 ("ARM\x64" / little-endian 0x644d5241).
+ARM64_IMAGE_MAGIC_OFF = 0x38
+ARM64_IMAGE_MAGIC = b"ARMd"
+
+# (offset_in_Image, pre_context, original_bytes, patched_bytes, post_context, description)
 PATCHES = [
     (
         0x7CA280,
+        bytes.fromhex("f70300aa1f0900712a0d0054ff4e00f1"),
         bytes.fromhex("cc010054"),  # b.gt 0x7ca2b8 (skip 20 ms __delay only if >= 20 ms elapsed)
         bytes.fromhex("0e000014"),  # b    0x7ca2b8 (always skip redundant 20 ms spin-wait)
+        bytes.fromhex("1afe8352f75200d119af00f01a00a872"),
         "update_and_active_soft_pipe: skip redundant 20 ms cold-start spin-wait",
     ),
 ]
@@ -53,14 +60,27 @@ def main() -> int:
     if raw_in[:2] != b"\x1f\x8b":
         sys.exit(f"patch-kernel: {args.input} is not gzip-compressed (Image.gz)")
 
-    image = bytearray(gzip.decompress(raw_in))
+    try:
+        image = bytearray(gzip.decompress(raw_in))
+    except (OSError, EOFError, zlib.error) as e:
+        sys.exit(f"patch-kernel: failed to decompress {args.input}: {e}")
+
+    if len(image) < ARM64_IMAGE_MAGIC_OFF + 4 or image[ARM64_IMAGE_MAGIC_OFF : ARM64_IMAGE_MAGIC_OFF + 4] != ARM64_IMAGE_MAGIC:
+        sys.exit(f"patch-kernel: {args.input} does not contain an ARM64 Linux Image (missing ARMd magic at 0x38)")
 
     changed = 0
     already = 0
-    for off, orig, patched, desc in PATCHES:
+    for off, pre, orig, patched, post, desc in PATCHES:
         src, dst = (patched, orig) if args.revert else (orig, patched)
-        if off + len(src) > len(image):
-            sys.exit(f"patch-kernel: offset 0x{off:x} past end of Image ({len(image)} bytes)")
+        if off < len(pre) or off + len(src) + len(post) > len(image):
+            sys.exit(f"patch-kernel: offset 0x{off:x} out of bounds for Image ({len(image)} bytes)")
+        cur_pre = bytes(image[off - len(pre) : off])
+        cur_post = bytes(image[off + len(src) : off + len(src) + len(post)])
+        if cur_pre != pre or cur_post != post:
+            sys.exit(
+                f"patch-kernel: surrounding context mismatch at 0x{off:x} ({desc}): "
+                f"wrong kernel build? pre={cur_pre.hex()} post={cur_post.hex()}"
+            )
         cur = bytes(image[off : off + len(src)])
         if cur == dst:
             already += 1
@@ -87,7 +107,7 @@ def main() -> int:
                 if gzip.decompress(existing) == bytes(image):
                     print(f"patch-kernel: {out_path} already up to date ({len(PATCHES)} patch(es))")
                     return 0
-            except OSError:
+            except (OSError, EOFError, zlib.error):
                 pass
 
     out_gz = compress_image(bytes(image))

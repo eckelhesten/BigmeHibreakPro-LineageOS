@@ -1,4 +1,4 @@
-From 70d9cfd61c76dc53a6588c1ae8eab68bf0e61566 Mon Sep 17 00:00:00 2001
+From 9f7ba92b702cf48bf9e94bdeca237640268fe43d Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Tue, 24 Nov 2026 00:12:23 +0000
 Subject: [PATCH] Allow a system-side audio HAL server
@@ -32,14 +32,14 @@ index 2163c51..88b3ffd 100644
  
    # /sys
 diff --git a/private/domain.te b/private/domain.te
-index bdc185c..7e5c1cf 100644
+index bdc185c..4dc3c49 100644
 --- a/private/domain.te
 +++ b/private/domain.te
 @@ -970,6 +970,8 @@ full_treble_only(`
      -shell
      userdebug_or_eng(`-su')
      -ueventd # uevent is granted create for this device, but we still neverallow I/O below
-+    # A system-side audio HAL: hal_audio uses VendorBinder (coredomain.te has the same exemption).
++    # A system-side audio HAL: hal_audio uses VendorBinder (coredomain.te exempts /proc).
 +    -hal_audio_server
    } vndbinder_device:chr_file rw_file_perms;
  ')
@@ -48,11 +48,11 @@ index bdc185c..7e5c1cf 100644
      coredomain
      -shell
      userdebug_or_eng(`-su')
-+    # A system-side audio HAL: hal_audio uses VendorBinder (coredomain.te has the same exemption).
++    # A system-side audio HAL: hal_audio uses VendorBinder (coredomain.te exempts /proc).
 +    -hal_audio_server
    } vndservicemanager:binder *;
  ')
  
 -- 
-2.43.0
+2.50.1 (Apple Git-155)
 

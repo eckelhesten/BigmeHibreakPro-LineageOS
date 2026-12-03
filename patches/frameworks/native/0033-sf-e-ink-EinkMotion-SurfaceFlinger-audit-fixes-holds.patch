@@ -1,0 +1,543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 10:47:48 +0100
+Subject: [PATCH 33/33] sf: e-ink: EinkMotion & SurfaceFlinger audit fixes
+ (holds, unlock, damage, wake)
+
+- NAT-01/NAT-14: watch vendor.xrz.hibreak_eink_invert, fps_limit, and hwc_idle
+  in EinkMotion; skip hot property reads on kUnchanged; drop duplicate
+  mModeProp/mTouchProp/mFingerProp fields.
+- NAT-03: record mSettleSerial when arming settle one-shots and only clear
+  force_global_refresh_mode after 500 ms if its serial matches (prevents
+  swallowing manual fullRefresh()).
+- NAT-04: release direct SFPS unlock from sleep into a full-screen reader in
+  pageWaveform() even when startBars() never ran while frozen.
+- NAT-05: default debug.sf.eink_sleep.mode to 0xb1 (HD: single doze minute
+  tick, no 400 ms HWC wake clean delay; safe with 0/16*q+2/250 output levels).
+- NAT-07: preserve mSleepBase in beginSleepTransition when barsMode == sleepMode.
+- NAT-08: clear mForceArmed, mArmedShow, and mFreezeForSleep on hold release.
+- NAT-09: require damage > 0.f for touchRecent to count as motion.
+- NAT-10: release held page turns immediately when mode leaves page mode.
+- NAT-11: ignore offscreen animated StatusBar#/InputMethod# layers, sum
+  individual clipped surfaceDamage rects instead of getBounds(), and scale
+  buffer-space damage into geomLayerBounds before geomLayerTransform.
+- NAT-12: adopt FAST directly (0 IPCs) when closing a reader menu while
+  touching and barsMode == fastMode.
+- NAT-13: watch vendor.xrz.hibreak_sleep with __system_property_wait to start
+  wake holds early (~140 ms) while waiting for at least one post-wake composite
+  and preserving wakeMin/wakeMax/SFPS guards (debug.sf.eink_sleep.early_wake).
+---
+ .../DisplayHardware/EinkMotion.cpp            | 184 +++++++++++++-----
+ .../DisplayHardware/EinkMotion.h              |  30 ++-
+ services/surfaceflinger/SurfaceFlinger.cpp    |  59 +++++-
+ 3 files changed, 213 insertions(+), 60 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index a535ce9..b21816c 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -41,13 +41,17 @@ constexpr char kForceModeProperty[] = "vendor.xrz.force_global_refresh_mode";
+ constexpr char kDisableCommitProperty[] = "vendor.xrz.disable_commit";
+ // A finger is on the screen (system_server, DisplayPolicy).
+ constexpr char kTouchProperty[] = "vendor.xrz.hibreak_touch";
+-// The phone is going to sleep (1) or waking up (0) (system_server, Notifier and PhoneWindowManager).
++// The phone is going to sleep (1) or waking up (0) (system_server, EinkPanelSignals / Notifier).
+ constexpr char kSleepProperty[] = "vendor.xrz.hibreak_sleep";
+ // The keyguard went away: a new value (uptime ms) with every unlock (system_server).
+ constexpr char kUnlockProperty[] = "vendor.xrz.hibreak_unlock";
+ // A finger on the fingerprint sensor: uptime ms of its last acquire, 0 once the sensor has
+ // answered (system_server, the keyguard's fingerprint authentication).
+ constexpr char kFingerProperty[] = "vendor.xrz.hibreak_finger";
++// Per-app inversion (HiBreakParts) and per-frame/idle properties written by vendor HWC.
++constexpr char kInvertProperty[] = "vendor.xrz.hibreak_eink_invert";
++constexpr char kFpsLimitProperty[] = "vendor.xrz.fps_limit";
++constexpr char kHwcIdleProperty[] = "vendor.xrz.hwc_idle";
+ 
+ uint32_t readUint(const prop_info* pi, uint32_t fallback) {
+     if (!pi) return fallback;
+@@ -67,7 +71,13 @@ uint32_t readUint(const prop_info* pi, uint32_t fallback) {
+ 
+ EinkMotion::EinkMotion()
+       : mWatch({kModeProperty, kForceModeProperty, kDisableCommitProperty, kTouchProperty,
+-                kSleepProperty, kUnlockProperty, kFingerProperty}) {}
++                kSleepProperty, kUnlockProperty, kFingerProperty, kInvertProperty,
++                kFpsLimitProperty, kHwcIdleProperty}) {}
++
++const prop_info* EinkMotion::hotInfo(HotProperty p, const char* name) const {
++    const prop_info* pi = mWatch.info(p);
++    return pi != nullptr ? pi : __system_property_find(name);
++}
+ 
+ bool EinkMotion::enabled() {
+     static const bool sEnabled = base::GetBoolProperty("debug.sf.eink_motion", false);
+@@ -88,14 +98,18 @@ void EinkMotion::setRepaint(std::function<void()> repaint) {
+         if (base::GetBoolProperty("debug.sf.eink_sleep", true)) {
+             base::SetProperty(kDisableCommitProperty, "0");
+         }
+-        std::thread([this] { threadLoop(); }).detach(); // lives as long as SurfaceFlinger
++        std::thread([this] { threadLoop(); }).detach();       // lives as long as SurfaceFlinger
++        std::thread([this] { sleepWatcherLoop(); }).detach(); // early wake on hibreak_sleep -> 0
+     }
+ }
+ 
+ void EinkMotion::reloadConfigIfChanged() {
+-    // The tuning properties, again only when a property other than the ones written all the time
+-    // changed (EinkPropertyWatch); those are read below on every composite.
+-    if (mWatch.othersChanged()) reloadTunables();
++    // Skip hot-property reads completely when nothing in the property area changed, and only
++    // reload the tuning properties when an unlisted property changed.
++    using Change = compositionengine::impl::EinkPropertyWatch<kHotCount>::Change;
++    const Change ch = mWatch.check();
++    if (ch == Change::kUnchanged) return;
++    if (ch == Change::kOthers) reloadTunables();
+     mConfig.touchDown = mConfig.touchEnabled && einkPropBool(mWatch.info(kHotTouch), false);
+     mConfig.asleep = einkPropBool(mWatch.info(kHotSleep), false);
+     mConfig.unlock = einkPropUint<uint64_t>(mWatch.info(kHotUnlock), 0);
+@@ -138,7 +152,8 @@ void EinkMotion::reloadTunables() {
+     c.barsMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_bars_mode", 0xb3);
+     if (isPageMode(c.barsMode)) c.readingBars = false;
+     c.sleep = base::GetBoolProperty("debug.sf.eink_sleep", true);
+-    c.sleepMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.mode", 0xb2);
++    c.earlyWake = base::GetBoolProperty("debug.sf.eink_sleep.early_wake", true);
++    c.sleepMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.mode", 0xb1);
+     c.sleepClean = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.clean", 4);
+     c.sleepQuiet = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.quiet_ms", 120));
+     // At least 600 ms: right after going to sleep the composer re-commits the last frame in its
+@@ -162,32 +177,40 @@ void EinkMotion::reloadTunables() {
+ }
+ 
+ uint32_t EinkMotion::readMode() {
+-    if (!mModeProp) mModeProp = __system_property_find(kModeProperty);
+-    const uint32_t mode = readUint(mModeProp, 0);
++    const uint32_t mode = readUint(hotInfo(kHotMode, kModeProperty), 0);
+     return mode == 0xffffffffu ? 0 : mode;
+ }
+ 
+ uint32_t EinkMotion::modeSerial() {
+-    if (!mModeProp) mModeProp = __system_property_find(kModeProperty);
+-    return mModeProp ? __system_property_serial(mModeProp) : 0u;
++    const prop_info* pi = hotInfo(kHotMode, kModeProperty);
++    return pi ? __system_property_serial(pi) : 0u;
++}
++
++uint32_t EinkMotion::forceSerial() {
++    const prop_info* pi = hotInfo(kHotForce, kForceModeProperty);
++    return pi ? __system_property_serial(pi) : 0u;
+ }
+ 
+ uint32_t EinkMotion::touchSerial() {
+     // The property exists from the first touch on; every touch down and up writes it.
+-    if (!mTouchProp) mTouchProp = __system_property_find(kTouchProperty);
+-    return mTouchProp ? __system_property_serial(mTouchProp) : 0u;
++    const prop_info* pi = hotInfo(kHotTouch, kTouchProperty);
++    return pi ? __system_property_serial(pi) : 0u;
+ }
+ 
+ bool EinkMotion::touchDownNow() {
+     // Read here, not from mConfig: the thread waits without composites coming in.
+-    if (!mTouchProp) mTouchProp = __system_property_find(kTouchProperty);
+-    return einkPropBool(mTouchProp, false);
++    return einkPropBool(hotInfo(kHotTouch, kTouchProperty), false);
+ }
+ 
+ void EinkMotion::writeMode(uint32_t mode) {
+     base::SetProperty(kModeProperty, std::to_string(mode));
+-    if (!mModeProp) mModeProp = __system_property_find(kModeProperty);
+-    mWrittenSerial = mModeProp ? __system_property_serial(mModeProp) : 0u;
++    mWrittenSerial = modeSerial();
++}
++
++void EinkMotion::armSettleForce(uint32_t mode, nsecs_t now) {
++    base::SetProperty(kForceModeProperty, std::to_string(mode));
++    mSettleSerial = forceSerial();
++    mSettleArmed = now;
+ }
+ 
+ bool EinkMotion::isFast(uint32_t mode) const {
+@@ -301,9 +324,10 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+             writeMode(mSleepWritten);
+             mSleepWrittenSerial = mWrittenSerial;
+             mSleepModeSet = (mSleepBase != mConfig.sleepMode);
+-        } else if (mConfig.sleepMode != 0 && ours && mSleepBase != mConfig.sleepMode) {
+-            // Our fast mode is the sleep mode already: it stays, and waking up still puts the
+-            // user's mode back.
++        } else if (mConfig.sleepMode != 0 && (ours || base != 0) &&
++                   mSleepBase != mConfig.sleepMode) {
++            // Our fast mode or reader-bars mode is the sleep mode already: it stays, and waking up
++            // still puts the user's mode back.
+             mSleepWritten = actual;
+             mSleepWrittenSerial = modeSerial();
+             mSleepModeSet = true;
+@@ -355,14 +379,39 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+ 
+ bool EinkMotion::fingerReading() {
+     // Read here, not from mConfig: the thread waits without composites coming in.
+-    if (!mFingerProp) mFingerProp = __system_property_find(kFingerProperty);
+-    const uint64_t at = einkPropUint<uint64_t>(mFingerProp, 0);
++    const uint64_t at = einkPropUint<uint64_t>(hotInfo(kHotFinger, kFingerProperty), 0);
+     // The time after the read: an acquire written while the thread was writing a property (an
+     // IPC of a few ms) is newer than the thread's own `now`, and would not count.
+     const uint64_t nowMs = static_cast<uint64_t>(ns2ms(systemTime()));
+     return at != 0 && at <= nowMs && nowMs - at < static_cast<uint64_t>(ns2ms(mConfig.fingerWindow));
+ }
+ 
++void EinkMotion::sleepWatcherLoop() {
++    // Start wake holds right when system_server clears vendor.xrz.hibreak_sleep (~140 ms before
++    // the first post-setPowerMode(ON) composite) while preserving all wakeMin/wakeMax/SFPS guards.
++    const prop_info* pi = nullptr;
++    while (!pi) {
++        pi = __system_property_find(kSleepProperty);
++        if (!pi) std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    }
++    uint32_t serial = __system_property_serial(pi);
++    while (true) {
++        uint32_t newSerial = serial;
++        __system_property_wait(pi, serial, &newSerial, nullptr);
++        serial = newSerial;
++        if (einkPropBool(pi, false)) continue; // only accelerate waking up (1 -> 0)
++        std::lock_guard lock(mMutex);
++        reloadConfigIfChanged();
++        if (mConfig.sleep && mConfig.earlyWake && !mConfig.asleep && mAsleep) {
++            const nsecs_t now = systemTime();
++            beginSleepTransition(false, now, 0);
++            if (mUnlockPending) beginUnlockHold(now);
++            mUnlockPending = false;
++            mCondition.notify_one();
++        }
++    }
++}
++
+ void EinkMotion::applySleepMode() {
+     // Asleep: the sleep screen's own mode (Normal: one-bit, only the changed pixels move), not
+     // the mode the user chose for apps. With "Clear" (GC16) every minute update was a full
+@@ -466,15 +515,19 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         }
+     }
+     if (mSettleArmed != 0 && now - mSettleArmed > ms2ns(500)) {
+-        // The settle one-shot has gone out with the repaint; nothing else may inherit it.
+-        base::SetProperty(kForceModeProperty, "-1");
++        // The settle one-shot has gone out with the repaint; clear it only if nothing else
++        // (HWC resetting to -1, or a manual fullRefresh()) wrote force_global_refresh_mode since.
++        if (forceSerial() == mSettleSerial) {
++            base::SetProperty(kForceModeProperty, "-1");
++        }
+         mSettleArmed = 0;
+     }
+     if (mConfig.touchDown) mLastTouch = now;
+     const bool touchRecent =
+             mConfig.touchEnabled && mLastTouch != 0 && now - mLastTouch <= mConfig.touchRecent;
+-    // Small changes (a video, an animated ad, a spinner) are not motion.
+-    const bool counts = damage >= mConfig.minArea || touchRecent;
++    // Small changes (a video, an animated ad, a spinner) are not motion; bufferless composites
++    // (damage == 0) never count even right after a tap.
++    const bool counts = damage >= mConfig.minArea || (damage > 0.f && touchRecent);
+     const bool inCadence = mLastFrame != 0 && now - mLastFrame <= mConfig.gap;
+     const bool touchCadence = mLastFrame != 0 && now - mLastFrame <= mConfig.touchGap;
+     if (counts) {
+@@ -541,6 +594,19 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     if (!mFast) {
+         const bool wantBars = mConfig.readingBars && barsVisible;
+         if (mBarsActive && !wantBars) {
++            // Closing a reader menu while touching: adopt FAST directly (0 IPCs) when barsMode
++            // already equals fastMode, instead of writing barsMode -> pageMode -> fastMode.
++            if (touchFast && mConfig.barsMode == mConfig.fastMode &&
++                current == mConfig.barsMode && modeSerial() == mWrittenSerial) {
++                mBase = mBarsBase;
++                mWritten = mConfig.barsMode;
++                mBarsActive = false;
++                mFast = true;
++                mMotionEnd = now;
++                mTouchHoldSince = 0;
++                mCondition.notify_one();
++                return;
++            }
+             endBars();
+             current = readMode();
+             if (isPageMode(current) && !touchFast && !(mConfig.ime && imeVisible) &&
+@@ -594,6 +660,25 @@ void EinkMotion::threadLoop() {
+                 mTurnBaseSerial = modeSerial();
+                 mTurnToBars = false;
+                 mBarsActive = false;
++                if (!isPageMode(mTurnBase)) {
++                    // Leaving a Reading app mid-page-turn: release immediately instead of holding
++                    // up to cleanHold (600 ms) while app-switch frames stream in.
++                    mFrozen = false;
++                    mFreezeForTurn = false;
++                    if (mTurnBase != 0) armSettleForce(mTurnBase, now);
++                    mStreak = 0;
++                    mLastMotionFrame = 0;
++                    mTurnReleased = now;
++                    base::SetProperty(kDisableCommitProperty, "0");
++                    ALOGI("page turn held %d ms: mode changed to 0x%x, released immediately",
++                          static_cast<int>(ns2ms(now - mFreezeStart)), mTurnBase);
++                    mLastFrame = 0;
++                    const auto repaint = mRepaint;
++                    lock.unlock();
++                    if (repaint) repaint();
++                    lock.lock();
++                    continue;
++                }
+             }
+             if (mTurnToBars && isPageMode(mTurnBase)) {
+                 // Not a page turn: the reader's menu. Shown at once in barsMode.
+@@ -601,10 +686,9 @@ void EinkMotion::threadLoop() {
+                 mFrozen = false;
+                 mFreezeForTurn = false;
+                 startBars(mTurnBase);
+-                base::SetProperty(kForceModeProperty, std::to_string(mConfig.barsMode));
++                armSettleForce(mConfig.barsMode, now);
+                 mStreak = 0;
+                 mLastMotionFrame = 0;
+-                mSettleArmed = now;
+                 mTurnReleased = now;
+                 base::SetProperty(kDisableCommitProperty, "0");
+                 ALOGI("page turn held %d ms: status bar, shown fast",
+@@ -646,7 +730,7 @@ void EinkMotion::threadLoop() {
+                 mFast = true;
+                 mMotionEnd = now;
+                 mTouchHoldSince = 0;
+-                base::SetProperty(kForceModeProperty, std::to_string(mConfig.fastMode));
++                armSettleForce(mConfig.fastMode, now);
+             }
+             // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the composer's
+             // current mode). Measured on the composed pixels (onComposed), in a page mode: the
+@@ -671,13 +755,12 @@ void EinkMotion::threadLoop() {
+             }
+             if (!toFast) {
+                 if (show != 0) {
+-                    base::SetProperty(kForceModeProperty, std::to_string(show));
++                    armSettleForce(show, now);
+                 }
+                 mStreak = 0;
+                 mLastMotionFrame = 0;
+             }
+             if (asPage) mPageShown = true;
+-            mSettleArmed = now;
+             mTurnReleased = now;
+             base::SetProperty(kDisableCommitProperty, "0");
+             ALOGI("page turn held %d ms: %s 0x%x (changed %.1f%%)",
+@@ -718,6 +801,11 @@ void EinkMotion::threadLoop() {
+             nsecs_t due = std::min(mFreezeStart + maxHold,
+                                    std::max(mFreezeStart + minHold,
+                                             mLastFrame + mConfig.sleepQuiet));
++            // Early wake hold started before the first post-wake composite: wait until at least
++            // one wake frame has been composed (bounded by maxHold) before releasing.
++            if (!mFreezeForSleep && !mFreezeForUnlock && mLastFrame < mFreezeStart) {
++                due = mFreezeStart + maxHold;
++            }
+             // Waking up with a finger on the side fingerprint sensor (it is the power button):
+             // the unlock is likely to follow, so the lock screen waits for the sensor's answer,
+             // bounded by finger_max_ms. A match ends this hold with the unlock's own; no match
+@@ -758,16 +846,23 @@ void EinkMotion::threadLoop() {
+                 mMotionEnd = now;
+                 mTouchHoldSince = 0;
+             }
+-            uint32_t pageBase = 0;
+-            if (mFreezeForUnlock && mBarsActive && !(mConfig.readingBars && mBarsVisible) &&
+-                takeBarsBase(&pageBase)) {
+-                // Unlocked into a reader's full-screen page (the lock screen had the status bar,
+-                // so barsMode stood in for the page mode): the page mode back and the page shown
+-                // in it now, not the wake mode and then a held page update of its own.
+-                writeMode(pageBase);
+-                base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(pageBase)));
+-                mTurnReleased = now;
+-                mPageShown = true;
++            if (mFreezeForUnlock && !(mConfig.readingBars && mBarsVisible)) {
++                uint32_t pageBase = 0;
++                if (mBarsActive && takeBarsBase(&pageBase)) {
++                    // Unlocked into a reader's full-screen page (the lock screen had the status
++                    // bar, so barsMode stood in for the page mode): put the page mode back and show
++                    // the page in its page waveform now.
++                    writeMode(pageBase);
++                    base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(pageBase)));
++                    mTurnReleased = now;
++                    mPageShown = true;
++                } else if (const uint32_t cur = readMode(); isPageMode(cur)) {
++                    // Direct SFPS unlock from sleep into a full-screen reader: onComposite returned
++                    // early while frozen so startBars() never ran; release in the page waveform.
++                    base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(cur)));
++                    mTurnReleased = now;
++                    mPageShown = true;
++                }
+             }
+             // The screen has settled: show it in one update.
+             base::SetProperty(kDisableCommitProperty, "0");
+@@ -777,7 +872,10 @@ void EinkMotion::threadLoop() {
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "",
+                   intoPage ? ", into the page: fast, then the page" : "");
+             mFrozen = false;
++            mFreezeForSleep = false;
+             mFreezeForUnlock = false;
++            mForceArmed = false;
++            mArmedShow = 0;
+             mFingerHeld = false;
+             mStreak = 0;
+             mLastFrame = 0; // the repaint must not count as motion
+@@ -832,9 +930,7 @@ void EinkMotion::threadLoop() {
+             writeMode(mBase);
+             if (mConfig.settleForce) {
+                 // A page mode's settle (the end of a scroll in a reader) is a page.
+-                base::SetProperty(kForceModeProperty,
+-                                  std::to_string(mBase != 0 ? pageWaveform(mBase) : 0xb2));
+-                mSettleArmed = now;
++                armSettleForce(mBase != 0 ? pageWaveform(mBase) : 0xb2, now);
+                 if (isPageMode(mBase)) mPageShown = true;
+             }
+         }
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index cc15755..1f91383 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -128,7 +128,8 @@ private:
+         // system_server; the rest are debug.sf.eink_sleep.* for tuning without a build.
+         bool sleep = true;           // debug.sf.eink_sleep
+         bool asleep = false;         // vendor.xrz.hibreak_sleep
+-        uint32_t sleepMode = 0xb2;   // .mode: refresh mode while asleep, 0 = the user's
++        bool earlyWake = true;       // .early_wake: start wake hold via __system_property_wait
++        uint32_t sleepMode = 0xb1;   // .mode: refresh mode while asleep (HD: 1 tick/min, no 400ms wake delay), 0 = user's
+         uint32_t sleepClean = 4;     // .clean: one-shot waveform for the sleep image, 0 = none
+         nsecs_t armDelay = 0;       // .arm_ms: when the one-shot is armed during the hold
+         uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
+@@ -157,9 +158,11 @@ private:
+     void reloadTunables();
+     uint32_t readMode();
+     uint32_t modeSerial();
++    uint32_t forceSerial();
+     uint32_t touchSerial();
+     bool touchDownNow();
+     void writeMode(uint32_t mode);
++    void armSettleForce(uint32_t mode, nsecs_t now);
+     bool isFast(uint32_t mode) const;
+     static bool isPageMode(uint32_t mode);
+     uint32_t pageWaveform(uint32_t mode) const;
+@@ -171,6 +174,7 @@ private:
+     // onComposite's work, under mMutex.
+     void compositeLocked(bool imeVisible, float damage, bool barsVisible);
+     void threadLoop();
++    void sleepWatcherLoop();
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
+     void beginUnlockHold(nsecs_t now);
+     bool fingerReading();
+@@ -185,19 +189,29 @@ private:
+     bool mStarted = false;
+     std::function<void()> mRepaint;
+     Config mConfig;
+-    // The properties written all the time (system_server, and our own writes): read on every
+-    // composite from their prop_info; writing them doesn't reload the tuning properties.
+-    enum HotProperty { kHotMode, kHotForce, kHotCommit, kHotTouch, kHotSleep, kHotUnlock,
+-                       kHotFinger, kHotCount };
++    // The properties written all the time (system_server, vendor HWC, and our own writes):
++    // writing them doesn't reload the tuning properties.
++    enum HotProperty {
++        kHotMode,
++        kHotForce,
++        kHotCommit,
++        kHotTouch,
++        kHotSleep,
++        kHotUnlock,
++        kHotFinger,
++        kHotInvert,
++        kHotFpsLimit,
++        kHotHwcIdle,
++        kHotCount,
++    };
++    const prop_info* hotInfo(HotProperty p, const char* name) const;
+     compositionengine::impl::EinkPropertyWatch<kHotCount> mWatch;
+-    const prop_info* mModeProp = nullptr;
+-    const prop_info* mTouchProp = nullptr;
+-    const prop_info* mFingerProp = nullptr;
+ 
+     nsecs_t mLastFrame = 0;
+     nsecs_t mLastMotionFrame = 0; // the last frame that counted as motion
+     nsecs_t mLastTouch = 0;       // the last composite with a finger down
+     nsecs_t mSettleArmed = 0;     // when the settle one-shot was armed, 0 = not armed
++    uint32_t mSettleSerial = 0;   // force_global_refresh_mode's serial when mSettleArmed was set
+     // Last timestamp that extends the FAST exit countdown (not reset by slow 500 ms cursor blinks).
+     nsecs_t mMotionEnd = 0;
+     uint32_t mStreak = 0;
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index f2f400d..bd4233d 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3281,6 +3281,12 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+             const auto& snapshot = layerFE->mSnapshot;
+             if (!snapshot || !snapshot->isVisible) continue;
+             if (panelStack && snapshot->outputFilter.layerStack != *panelStack) continue;
++            FloatRect bounds = snapshot->transformedBounds;
++            const bool hasBounds = !bounds.isEmpty();
++            if (panelStack && !panel.isEmpty()) bounds = bounds.intersect(panel);
++            // Ignore layers whose non-empty bounds are completely offscreen (e.g. animated
++            // StatusBar#/InputMethod# layers during InsetsAnimation).
++            if (hasBounds && bounds.isEmpty()) continue;
+             if (!imeVisible && snapshot->name.find("InputMethod#") != std::string::npos) {
+                 imeVisible = true;
+             }
+@@ -3288,20 +3294,57 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+                                  snapshot->name.find("NotificationShade#") != std::string::npos)) {
+                 barsVisible = true;
+             }
+-            FloatRect bounds = snapshot->transformedBounds;
+-            if (panelStack && !panel.isEmpty()) bounds = bounds.intersect(panel);
+             if (bounds.isEmpty()) continue;
+             if (!panelStack || panel.isEmpty()) {
+                 screen = std::max(screen, bounds.getWidth() * bounds.getHeight());
+             }
+             if (!snapshot->changes.test(frontend::RequestedLayerState::Changes::Buffer)) continue;
+-            FloatRect area = bounds;
+-            const Rect damage = snapshot->surfaceDamage.getBounds();
+-            if (damage.isValid() && !damage.isEmpty()) {
+-                const Rect onScreen = snapshot->geomLayerTransform.transform(damage);
+-                area = bounds.intersect(onScreen.toFloatRect());
++            const Rect damageBounds = snapshot->surfaceDamage.getBounds();
++            if (damageBounds.isValid() && !damageBounds.isEmpty()) {
++                // Sum individual clipped damage rects instead of getBounds() (avoids two small
++                // opposite-corner rects inflating to ~95% panel area), scaling from buffer space
++                // into layer space so sub-resolution SurfaceViews map accurately.
++                const Rect bufBounds = (snapshot->geomContentCrop.isValid() &&
++                                        !snapshot->geomContentCrop.isEmpty())
++                        ? snapshot->geomContentCrop
++                        : snapshot->geomBufferSize;
++                const bool scaleFromBuf = bufBounds.isValid() && !bufBounds.isEmpty() &&
++                        !snapshot->geomLayerBounds.isEmpty();
++                const float sx = scaleFromBuf
++                        ? snapshot->geomLayerBounds.getWidth() /
++                                static_cast<float>(bufBounds.getWidth())
++                        : 1.f;
++                const float sy = scaleFromBuf
++                        ? snapshot->geomLayerBounds.getHeight() /
++                                static_cast<float>(bufBounds.getHeight())
++                        : 1.f;
++                size_t count = 0;
++                const Rect* rects = snapshot->surfaceDamage.getArray(&count);
++                float layerChanged = 0.f;
++                for (size_t i = 0; i < count; i++) {
++                    Rect r = rects[i];
++                    if (!r.isValid() || r.isEmpty()) continue;
++                    FloatRect inLayer;
++                    if (scaleFromBuf) {
++                        if (!r.intersect(bufBounds, &r)) continue;
++                        inLayer = FloatRect(
++                                snapshot->geomLayerBounds.left + (r.left - bufBounds.left) * sx,
++                                snapshot->geomLayerBounds.top + (r.top - bufBounds.top) * sy,
++                                snapshot->geomLayerBounds.left + (r.right - bufBounds.left) * sx,
++                                snapshot->geomLayerBounds.top + (r.bottom - bufBounds.top) * sy);
++                    } else {
++                        inLayer = r.toFloatRect();
++                    }
++                    const FloatRect area =
++                            bounds.intersect(snapshot->geomLayerTransform.transform(inLayer));
++                    if (area.isValid() && !area.isEmpty()) {
++                        layerChanged += area.getWidth() * area.getHeight();
++                    }
++                }
++                changed += std::min(layerChanged, bounds.getWidth() * bounds.getHeight());
++            } else {
++                changed += bounds.getWidth() * bounds.getHeight();
+             }
+-            if (area.isValid()) changed += area.getWidth() * area.getHeight();
+         }
+         EinkMotion::get().onComposite(imeVisible, std::min(1.f, changed / screen), barsVisible);
+     }
+-- 
+2.50.1 (Apple Git-155)
+

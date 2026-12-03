@@ -1,4 +1,4 @@
-From 5aab094063b2460873cffec89b5df86f7f0f6536 Mon Sep 17 00:00:00 2001
+From ddbf2d81dc75cc466c2281f2e67da61c7789ff84 Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Sat, 14 Nov 2026 19:46:09 +0100
 Subject: [PATCH] iconloader: a solid ring around shaped icons on e-ink
@@ -10,30 +10,157 @@ white backgrounds had no visible edge on the white home screen.
 
 Change-Id: I4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70
 ---
- .../icons/FastBitmapDrawableDelegate.kt       | 47 ++++++++++++++++++-
- .../icons/mono/ThemedIconDelegate.kt          |  7 ++-
- 2 files changed, 52 insertions(+), 2 deletions(-)
+ .../com/android/launcher3/icons/BitmapInfo.kt |   4 +
+ .../launcher3/icons/ClockDrawableWrapper.kt   |   2 +-
+ .../launcher3/icons/FastBitmapDrawable.kt     |   8 +
+ .../icons/FastBitmapDrawableDelegate.kt       | 157 +++++++++++++++++-
+ .../icons/mono/ThemedIconDelegate.kt          |  10 +-
+ 5 files changed, 174 insertions(+), 7 deletions(-)
 
+diff --git a/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt b/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt
+index d6489b8..a5628d8 100644
+--- a/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt
++++ b/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt
+@@ -22,6 +22,8 @@ import androidx.annotation.ColorRes
+ import androidx.annotation.DrawableRes
+ import androidx.annotation.IntDef
+ import com.android.launcher3.icons.BitmapInfo.Companion.FLAG_THEMED
++import com.android.launcher3.icons.FastBitmapDrawableDelegate.Companion.EINK_ICON_RING
++import com.android.launcher3.icons.FastBitmapDrawableDelegate.Companion.resolveEinkRingColor
+ import com.android.launcher3.icons.FastBitmapDrawableDelegate.DelegateFactory
+ import com.android.launcher3.icons.FastBitmapDrawableDelegate.SimpleDelegateFactory
+ import com.android.launcher3.icons.PlaceHolderDrawableDelegate.PlaceHolderDelegateFactory
+@@ -117,6 +119,8 @@ data class BitmapInfo(
+                         creationFlags.hasMask(FLAG_SKIP_USER_BADGE),
+                     )
+                 } else null,
++            einkRingColor = if (EINK_ICON_RING) resolveEinkRingColor(context) else 0,
++            einkRingDensity = if (EINK_ICON_RING) context.resources.displayMetrics.density else 0f,
+         )
+ 
+     /**
+diff --git a/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt b/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
+index 6af97b7..d6b0d22 100644
+--- a/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
++++ b/iconloaderlib/src/com/android/launcher3/icons/ClockDrawableWrapper.kt
+@@ -162,7 +162,7 @@ private constructor(base: AdaptiveIconDrawable, private val animationInfo: Clock
+             bounds: Rect,
+             paint: Paint,
+         ) {
+-            canvas.drawShaderInBounds(bounds, iconShape, paint, animInfo.shader)
++            canvas.drawShaderInBounds(bounds, iconShape, paint, animInfo.shader, host)
+ 
+             // prepare and draw the foreground
+             animInfo.applyTime(time, foreground)
+diff --git a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
+index 63cc78c..61f71c2 100644
+--- a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
++++ b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
+@@ -49,6 +49,8 @@ constructor(
+     @JvmField @DrawableCreationFlags val creationFlags: Int = 0,
+     private val disabledAlpha: Float = 1f,
+     val badge: Drawable? = null,
++    internal val einkRingColor: Int = 0,
++    internal val einkRingDensity: Float = 0f,
+ ) : Drawable(), Callback {
+ 
+     @JvmOverloads constructor(b: Bitmap, iconColor: Int = 0) : this(BitmapInfo.of(b, iconColor))
+@@ -245,6 +247,8 @@ constructor(
+             disabledAlpha,
+             delegateFactory,
+             level,
++            einkRingColor,
++            einkRingDensity,
+         )
+ 
+     // Returns if the FastBitmapDrawable contains a badge.
+@@ -275,6 +279,8 @@ constructor(
+         val disabledAlpha: Float,
+         val delegateFactory: DelegateFactory,
+         val level: Int,
++        val einkRingColor: Int = 0,
++        val einkRingDensity: Float = 0f,
+     ) : ConstantState() {
+ 
+         override fun newDrawable() =
+@@ -285,6 +291,8 @@ constructor(
+                     creationFlags = creationFlags,
+                     badge = badgeConstantState?.newDrawable(),
+                     disabledAlpha = disabledAlpha,
++                    einkRingColor = einkRingColor,
++                    einkRingDensity = einkRingDensity,
+                 )
+                 .apply {
+                     isDisabled = this@FastBitmapConstantState.isDisabled
 diff --git a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
-index 563d5b9..dc2ec52 100644
+index 563d5b9..a68f126 100644
 --- a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
 +++ b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
-@@ -24,8 +24,12 @@ import android.graphics.Paint
+@@ -16,17 +16,28 @@
+ 
+ package com.android.launcher3.icons
+ 
++import android.content.Context
++import android.content.res.Configuration
++import android.content.res.Resources
++import android.graphics.Bitmap
+ import android.graphics.BitmapShader
+ import android.graphics.Canvas
+ import android.graphics.Color
+ import android.graphics.ColorFilter
+ import android.graphics.Paint
++import android.graphics.PorterDuff
++import android.graphics.PorterDuffColorFilter
  import android.graphics.Rect
  import android.graphics.Shader
  import android.graphics.Shader.TileMode.CLAMP
-+import android.content.res.Configuration
-+import android.content.res.Resources
 +import android.util.Log
++import android.util.SparseArray
  import androidx.core.graphics.ColorUtils
  import com.android.launcher3.icons.BitmapInfo.Companion.FLAG_FULL_BLEED
-+import com.android.launcher3.icons.IconNormalizer.ICON_VISIBLE_AREA_FACTOR
++import com.android.launcher3.icons.GraphicsUtils.getColorMultipliedFilter
  import com.android.launcher3.icons.GraphicsUtils.resizeToContentSize
++import com.android.launcher3.icons.IconNormalizer.ICON_VISIBLE_AREA_FACTOR
++import java.util.WeakHashMap
  
  /** A delegate for changing the rendering of [FastBitmapDrawable], to support multi-inheritance */
-@@ -129,12 +133,61 @@ interface FastBitmapDrawableDelegate {
+ interface FastBitmapDrawableDelegate {
+@@ -79,7 +90,10 @@ interface FastBitmapDrawableDelegate {
+         ): FastBitmapDrawableDelegate
+     }
+ 
+-    class FullBleedDrawableDelegate(bitmapInfo: BitmapInfo) : FastBitmapDrawableDelegate {
++    class FullBleedDrawableDelegate(
++        bitmapInfo: BitmapInfo,
++        private val host: FastBitmapDrawable? = null,
++    ) : FastBitmapDrawableDelegate {
+         private val shader = BitmapShader(bitmapInfo.icon, CLAMP, CLAMP)
+ 
+         override fun drawContent(
+@@ -89,7 +103,7 @@ interface FastBitmapDrawableDelegate {
+             bounds: Rect,
+             paint: Paint,
+         ) {
+-            canvas.drawShaderInBounds(bounds, iconShape, paint, shader)
++            canvas.drawShaderInBounds(bounds, iconShape, paint, shader, host)
+         }
+     }
+ 
+@@ -113,7 +127,8 @@ interface FastBitmapDrawableDelegate {
+             paint: Paint,
+             host: FastBitmapDrawable,
+         ) =
+-            if ((bitmapInfo.flags and FLAG_FULL_BLEED) != 0) FullBleedDrawableDelegate(bitmapInfo)
++            if ((bitmapInfo.flags and FLAG_FULL_BLEED) != 0)
++                FullBleedDrawableDelegate(bitmapInfo, host)
+             else SimpleDrawableDelegate
+     }
+ 
+@@ -128,13 +143,147 @@ interface FastBitmapDrawableDelegate {
+             iconShape: IconShape,
              paint: Paint,
              shader: Shader?,
++            host: FastBitmapDrawable? = null,
          ) {
 -            drawBitmap(iconShape.shadowLayer, null, bounds, paint)
 +            if (!EINK_ICON_RING) {
@@ -44,31 +171,112 @@ index 563d5b9..dc2ec52 100644
                  iconShape.shapeRenderer.render(this, paint)
                  paint.shader = null
              }
-+            drawEinkRing(bounds, iconShape, paint.alpha)
-+        }
++            drawEinkRing(bounds, iconShape, paint, host)
+         }
 +
 +        /**
 +         * E-ink: a solid ring along the icon shape instead of the soft shadow, which the panel
-+         * shows as a grey smudge. The width stays consistent on screen (capped on tiny icons)
-+         * and follows light/dark mode. Does nothing unless [EINK_ICON_RING].
++         * shows as a grey smudge. The ring is pre-rendered once per (iconShape, stroke) into an
++         * alpha mask bitmap and blitted with the host context's theme polarity, alpha, and color
++         * filter. Does nothing unless [EINK_ICON_RING].
 +         */
-+        fun Canvas.drawEinkRing(bounds: Rect, iconShape: IconShape, alpha: Int) {
-+            if (!EINK_ICON_RING || bounds.width() <= 0) return
-+            val res = Resources.getSystem()
-+            val night =
-+                (res.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-+                    Configuration.UI_MODE_NIGHT_YES
-+            val ringPx = minOf(2f * res.displayMetrics.density, bounds.width() * 0.08f)
++        fun Canvas.drawEinkRing(
++            bounds: Rect,
++            iconShape: IconShape,
++            paint: Paint,
++            host: FastBitmapDrawable? = null,
++        ) {
++            if (!EINK_ICON_RING) return
++            val minDim = minOf(bounds.width(), bounds.height())
++            val pathSize = iconShape.pathSize
++            if (minDim <= 0 || pathSize <= 0) return
++
++            val density =
++                if (host != null && host.einkRingDensity > 0f) host.einkRingDensity
++                else Resources.getSystem().displayMetrics.density
++            val ringColor =
++                if (host != null && host.einkRingColor != 0) host.einkRingColor
++                else systemRingColor()
++
++            val ringPx = minOf(2f * density, minDim * 0.08f)
++            val strokeMaskKey = Math.round(ringPx * (pathSize.toFloat() / minDim) * 2f).coerceAtLeast(1)
++            val mask = getOrCreateRingMask(iconShape, strokeMaskKey)
++
 +            val ringPaint = einkRingPaint.get()!!
-+            ringPaint.color = if (night) Color.WHITE else Color.BLACK
-+            ringPaint.alpha = alpha
-+            resizeToContentSize(bounds, iconShape.pathSize.toFloat()) {
-+                val pathToPixels =
-+                    bounds.width() / iconShape.pathSize.toFloat() * ICON_VISIBLE_AREA_FACTOR
-+                ringPaint.strokeWidth = ringPx / pathToPixels
-+                drawPath(iconShape.path, ringPaint)
++            ringPaint.color = ringColor
++            ringPaint.alpha = paint.alpha
++            val hostFilter = paint.colorFilter
++            ringPaint.colorFilter =
++                if (hostFilter == null) {
++                    if (ringColor == Color.WHITE) WHITE_RING_FILTER else BLACK_RING_FILTER
++                } else {
++                    getColorMultipliedFilter(ringColor, hostFilter)
++                }
++            drawBitmap(mask, null, bounds, ringPaint)
++            ringPaint.colorFilter = null
++        }
++
++        /**
++         * Resolves the ring ink color from [context]'s actual theme (handling dark wallpapers in
++         * light mode and light-only apps in dark mode) before falling back to uiMode.
++         */
++        internal fun resolveEinkRingColor(context: Context): Int {
++            val text = GraphicsUtils.getAttrColor(context, android.R.attr.textColorPrimary)
++            val dark =
++                if (Color.alpha(text) != 0) {
++                    val luma =
++                        0.299 * Color.red(text) +
++                            0.587 * Color.green(text) +
++                            0.114 * Color.blue(text)
++                    luma >= 128.0
++                } else {
++                    (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
++                        Configuration.UI_MODE_NIGHT_YES
++                }
++            return if (dark) Color.WHITE else Color.BLACK
++        }
++
++        private fun systemRingColor(): Int {
++            val night =
++                (Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
++                    Configuration.UI_MODE_NIGHT_YES
++            return if (night) Color.WHITE else Color.BLACK
++        }
++
++        private fun getOrCreateRingMask(iconShape: IconShape, strokeMaskKey: Int): Bitmap {
++            synchronized(ringMaskCache) {
++                val perShape = ringMaskCache[iconShape]
++                val cached = perShape?.get(strokeMaskKey)
++                if (cached != null) return cached
 +            }
-         }
++            val size = iconShape.pathSize
++            val strokePx = strokeMaskKey / 2f
++            val maskBounds = Rect(0, 0, size, size)
++            val strokeInPath = strokePx / ICON_VISIBLE_AREA_FACTOR
++            val temp =
++                BitmapRenderer.createSoftwareBitmap(size, size) { c ->
++                    val p =
++                        Paint(Paint.ANTI_ALIAS_FLAG).apply {
++                            style = Paint.Style.STROKE
++                            color = Color.WHITE
++                            strokeWidth = strokeInPath
++                        }
++                    c.resizeToContentSize(maskBounds, size.toFloat()) {
++                        drawPath(iconShape.path, p)
++                    }
++                }
++            val mask = temp.extractAlpha()
++            temp.recycle()
++            synchronized(ringMaskCache) {
++                val perShape =
++                    ringMaskCache.getOrPut(iconShape) { SparseArray(4) }
++                if (perShape.size() >= MAX_STROKE_CACHE_PER_SHAPE) {
++                    perShape.clear()
++                }
++                perShape.put(strokeMaskKey, mask)
++            }
++            return mask
++        }
 +
 +        /**
 +         * E-ink panels (debug.sysui.eink_palette=1): icons get a solid ring instead of a shadow.
@@ -85,17 +293,20 @@ index 563d5b9..dc2ec52 100644
 +                false
 +            }
 +
++        private const val MAX_STROKE_CACHE_PER_SHAPE = 8
++        private val ringMaskCache = WeakHashMap<IconShape, SparseArray<Bitmap>>()
++        private val BLACK_RING_FILTER = PorterDuffColorFilter(Color.BLACK, PorterDuff.Mode.SRC_IN)
++        private val WHITE_RING_FILTER = PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
++
 +        // ThreadLocal: iconloader draws on both the UI thread and background icon executors.
 +        private val einkRingPaint: ThreadLocal<Paint> =
 +            ThreadLocal.withInitial {
-+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
-+                    style = Paint.Style.STROKE
-+                }
++                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 +            }
      }
  }
 diff --git a/iconloaderlib/src/com/android/launcher3/icons/mono/ThemedIconDelegate.kt b/iconloaderlib/src/com/android/launcher3/icons/mono/ThemedIconDelegate.kt
-index e056d71..e5fd8e8 100644
+index e056d71..bcbd040 100644
 --- a/iconloaderlib/src/com/android/launcher3/icons/mono/ThemedIconDelegate.kt
 +++ b/iconloaderlib/src/com/android/launcher3/icons/mono/ThemedIconDelegate.kt
 @@ -24,6 +24,8 @@ import android.graphics.Rect
@@ -107,7 +318,15 @@ index e056d71..e5fd8e8 100644
  import com.android.launcher3.icons.FastBitmapDrawableDelegate.DelegateFactory
  import com.android.launcher3.icons.GraphicsUtils.getColorMultipliedFilter
  import com.android.launcher3.icons.GraphicsUtils.resizeToContentSize
-@@ -59,13 +61,16 @@ class ThemedIconDelegate(
+@@ -35,6 +37,7 @@ class ThemedIconDelegate(
+     constantState: ThemedIconInfo,
+     val bitmapInfo: BitmapInfo,
+     val paint: Paint,
++    private val host: FastBitmapDrawable? = null,
+ ) : FastBitmapDrawableDelegate {
+ 
+     private val colorFg = constantState.colorFg
+@@ -59,13 +62,16 @@ class ThemedIconDelegate(
          bounds: Rect,
          paint: Paint,
      ) {
@@ -121,10 +340,17 @@ index e056d71..e5fd8e8 100644
              drawPaint(paint)
              drawBitmap(monoIcon, null, shapeBounds, monoPaint)
          }
-+        canvas.drawEinkRing(bounds, iconShape, monoPaint.alpha)
++        canvas.drawEinkRing(bounds, iconShape, paint, host)
      }
  
      override fun setAlpha(alpha: Int) {
+@@ -103,5 +109,5 @@ class ThemedIconInfo(val mono: Bitmap, val colorBg: Int, val colorFg: Int) : Del
+         iconShape: IconShape,
+         paint: Paint,
+         host: FastBitmapDrawable,
+-    ) = ThemedIconDelegate(this, bitmapInfo, paint)
++    ) = ThemedIconDelegate(this, bitmapInfo, paint, host)
+ }
 -- 
 2.50.1 (Apple Git-155)
 

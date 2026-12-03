@@ -12,14 +12,16 @@ import android.service.quicksettings.TileService;
 
 /** Closes the panel, then does one full refresh of the screen underneath. */
 public class EinkRefreshTile extends TileService {
-    private static final long PANEL_CLOSE_DELAY_MS = 400;
+    // Past the QS shade collapse animation and HWC's 600 ms anti-flicker window so no trailing
+    // collapse frame re-arms anti-flicker after GC16.
+    private static final long PANEL_CLOSE_DELAY_MS = 650;
     // The process's, not the service's: SystemUI may unbind the tile once the panel has closed,
     // and the refresh must still run then (the app is persistent).
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static PowerManager sPowerManager;
     private static final Runnable sRefresh = () -> {
         if (sPowerManager != null && !sPowerManager.isInteractive()) return;
-        Eink.fullRefresh();
+        Eink.fullRefreshAsync();
     };
 
     @Override

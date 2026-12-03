@@ -13,9 +13,13 @@ cd "$SRC" || { echo "BUILD_RESULT=no-src-dir"; exit 1; }
 # build sees it as newer than its outputs. With -a, a file edited locally while an earlier
 # build ran kept a time older than that build's outputs and was never rebuilt.
 mkdir -p device/bigme vendor/bigme
-rsync -rlpD --checksum --delete /srv/hibreak-src/device/bigme/ device/bigme/ \
+rsync -rlpD --checksum --delete \
+  --exclude='.git' --exclude='__pycache__' --exclude='.DS_Store' \
+  /srv/hibreak-src/device/bigme/ device/bigme/ \
   || { echo "BUILD_RESULT=rsync-device-failed"; exit 1; }
-rsync -rlpD --checksum --delete --exclude=hibreakpro/prebuilt/kernel \
+rsync -rlpD --checksum --delete \
+  --exclude='.git' --exclude='release-keys.tar.gz.gpg' --exclude='__pycache__' --exclude='.DS_Store' \
+  --exclude=hibreakpro/prebuilt/kernel \
   /srv/hibreak-src/vendor/bigme/ vendor/bigme/ \
   || { echo "BUILD_RESULT=rsync-vendor-failed"; exit 1; }
 python3 /srv/hibreak-src/scripts/build/patch-kernel.py \
@@ -67,16 +71,18 @@ set +u
 source build/envsetup.sh
 breakfast hibreakpro "${BUILD_TYPE:-userdebug}" || { echo "BUILD_RESULT=breakfast-failed"; exit 1; }
 set -u
-# Switching flavours: the build doesn't take apps out of the staging directories when they leave
-# PRODUCT_PACKAGES, so the old flavour's apps would end up in the new images. installclean empties
-# them (compiled objects stay). No stamp: built before flavours existed, which was microG.
+# Switching flavours or build types (userdebug <-> user): the build doesn't take files out of
+# staging directories when they leave PRODUCT_PACKAGES (e.g. hbdebug.sh/rc, adb_keys, or old
+# flavour APKs). installclean empties staging (compiled objects stay).
+build_type="${BUILD_TYPE:-userdebug}"
+want_stamp="$HIBREAK_FLAVOR:$build_type"
 stamp="$OUT/.hibreak-flavor"
-last=$(cat "$stamp" 2>/dev/null || echo microg)
-if [ -d "$OUT" ] && [ "$last" != "$HIBREAK_FLAVOR" ]; then
-  echo "== flavour $last -> $HIBREAK_FLAVOR: installclean"
+last=$(cat "$stamp" 2>/dev/null || echo "microg:userdebug")
+if [ -d "$OUT" ] && [ "$last" != "$want_stamp" ]; then
+  echo "== build $last -> $want_stamp: installclean"
   m installclean || { echo "BUILD_RESULT=installclean-failed"; exit 1; }
 fi
-mkdir -p "$OUT" && echo "$HIBREAK_FLAVOR" > "$stamp"
+mkdir -p "$OUT" && echo "$want_stamp" > "$stamp"
 # Drop stale dated OTA zip hardlinks from earlier days so ls -t picks today's filename.
 rm -f "$OUT"/lineage-*-UNOFFICIAL-"$HIBREAK_FLAVOR"-hibreakpro.zip
 start=$(date +%s)

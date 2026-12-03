@@ -1,0 +1,811 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Wed, 2 Dec 2026 22:41:21 +0100
+Subject: [PATCH] sf: e-ink Reading: page updates decided on the composed
+ pixels
+
+Reading held every frame whose layers declared at least min_area_pct of damage as a page
+turn and showed it with a GC16. Kindle draws its page again once a minute, unchanged, with
+full damage: the page flashed every minute while the reader sat still (public issue #10;
+measured 2026-12-02: 0 pixels changed, held 139 ms, shown in 0xb0).
+
+What changed is now measured where the picture is made, in three parts with one owner each:
+- EinkMotion decides, per composite, what the panel's frame is for: in a page mode it is
+  kept as the reference, a frame of a held page turn is also measured against it, and any
+  other mode (FAST, a reader's menu, Default, sleep) forgets the reference, so the next page
+  after it is always a full GC16, as before. It hands that to CompositionEngine
+  (Output::setEinkPageTracking, like the keyboard state), which only passes it on in
+  DisplaySettings::einkTrack.
+- RenderEngine's EinkPageTracker (skia/EinkPageTracker) keeps the panel's last composed
+  picture and compares a measured frame with it on the GPU in 16x16 blocks: one shader pass
+  into a 52x103 map, read back only for held frames, which wait anyway. Outside the page
+  modes it holds no surfaces.
+- renderengine/EinkTrack is the channel: SurfaceFlinger takes a token per frame before
+  composing and asks for that frame's result after it; the result is "unknown" (1) when
+  nothing was measured for it, when the frame was composed twice (a missed composition
+  strategy prediction) or when CompositionEngine reused or failed a client composition
+  (EinkTrack::invalidate).
+
+EinkMotion gets the result after each composite (onComposed); the release of a held page
+turn then shows:
+- nothing, when the held frames changed nothing (the same page again: no flash at all);
+- the page mode itself (HD, no flash) when they changed less than
+  debug.sf.eink_motion.page_change_pct (default 5; a footer-sized change measures about
+  1.4 %, a Kindle page about 50 %);
+- a GC16 page otherwise, or when the result is unknown or missing (waited for at most
+  100 ms).
+The shortcuts apply only while the panel shows a page: EinkMotion keeps whether its last
+whole picture went out as a page (a GC16 page, a reader's page after FAST or after an unlock).
+Anything shown outside a page mode, and the frames held for sleep, waking up and unlocking
+(shown in their own one-shot, NORMAL 1-bit when waking up), clear it, and their frames forget
+the reference; the next turn is then a full page, so a page never stays in 1 bit because an
+unchanged re-post was skipped. An unchanged turn is released without a repaint: the panel
+shows it already, and a repaint without new buffers or a one-shot would not reach the panel,
+only the kernel-dither mirror (native 0029).
+page_change_pct=0 restores the old behaviour and turns the tracking off. The held frames'
+changes are summed, each against the frame before it, so a multi-frame turn never measures
+less than it changed.
+
+Checked without a build: the shader in skia-python on Kindle screenshots (same page 0 %,
+test page 56.6 %, a footer-sized change 1.4 %, 1/255 ignored); EinkPageTracker and
+EinkTrack against Skia's headers with -Werror, and run on CPU stand-ins for the Skia calls
+(page, same page, footer, recompose, reuse, FAST, protected context, nothing composed);
+EinkMotion with stub headers with -Werror and run in a harness for the tracking it sets
+(page, menu, sleep, wake, Default, off) and each release case. On the phone (1.0.12):
+Kindle's footer change measures 0.69 %, KOReader's page turn 56 % and its menu 36 %.
+---
+ libs/renderengine/Android.bp                  |   2 +
+ libs/renderengine/EinkTrack.cpp               |  60 +++++++
+ .../include/renderengine/DisplaySettings.h    |   9 +-
+ .../include/renderengine/EinkTrack.h          |  49 ++++++
+ libs/renderengine/skia/EinkPageTracker.cpp    | 148 ++++++++++++++++++
+ libs/renderengine/skia/EinkPageTracker.h      |  50 ++++++
+ libs/renderengine/skia/SkiaRenderEngine.cpp   |   6 +
+ libs/renderengine/skia/SkiaRenderEngine.h     |   3 +
+ .../include/compositionengine/impl/Output.h   |   3 +
+ .../CompositionEngine/src/Output.cpp          |  15 ++
+ .../DisplayHardware/EinkMotion.cpp            |  90 +++++++++--
+ .../DisplayHardware/EinkMotion.h              |  18 +++
+ services/surfaceflinger/SurfaceFlinger.cpp    |  11 ++
+ 13 files changed, 454 insertions(+), 10 deletions(-)
+ create mode 100644 libs/renderengine/EinkTrack.cpp
+ create mode 100644 libs/renderengine/include/renderengine/EinkTrack.h
+ create mode 100644 libs/renderengine/skia/EinkPageTracker.cpp
+ create mode 100644 libs/renderengine/skia/EinkPageTracker.h
+
+diff --git a/libs/renderengine/Android.bp b/libs/renderengine/Android.bp
+index 847a886..64cd760 100644
+--- a/libs/renderengine/Android.bp
++++ b/libs/renderengine/Android.bp
+@@ -70,6 +70,7 @@ cc_library_static {
+ filegroup {
+     name: "librenderengine_sources",
+     srcs: [
++        "EinkTrack.cpp",
+         "ExternalTexture.cpp",
+         "RenderEngine.cpp",
+     ],
+@@ -88,6 +89,7 @@ filegroup {
+         "skia/AutoBackendTexture.cpp",
+         "skia/Cache.cpp",
+         "skia/ColorSpaces.cpp",
++        "skia/EinkPageTracker.cpp",
+         "skia/GaneshVkRenderEngine.cpp",
+         "skia/GraphiteVkRenderEngine.cpp",
+         "skia/GLExtensions.cpp",
+diff --git a/libs/renderengine/EinkTrack.cpp b/libs/renderengine/EinkTrack.cpp
+new file mode 100644
+index 0000000..c689824
+--- /dev/null
++++ b/libs/renderengine/EinkTrack.cpp
+@@ -0,0 +1,60 @@
++/*
++ * Copyright 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <renderengine/EinkTrack.h>
++
++#include <mutex>
++
++namespace android::renderengine {
++
++namespace {
++
++std::mutex sMutex;
++EinkTrack::Frame sFrame;
++uint64_t sResultFrame = 0; // the frame the result belongs to (0 = none)
++float sResultChange = 1.f;
++
++} // namespace
++
++uint64_t EinkTrack::beginFrame() {
++    std::lock_guard lock(sMutex);
++    return ++sFrame.id;
++}
++
++float EinkTrack::frameChange(uint64_t frame) {
++    std::lock_guard lock(sMutex);
++    return sResultFrame == frame ? sResultChange : 1.f;
++}
++
++void EinkTrack::invalidate() {
++    std::lock_guard lock(sMutex);
++    sFrame.epoch++;
++    sResultFrame = sFrame.id;
++    sResultChange = 1.f;
++}
++
++EinkTrack::Frame EinkTrack::currentFrame() {
++    std::lock_guard lock(sMutex);
++    return sFrame;
++}
++
++void EinkTrack::publish(uint64_t id, float changed) {
++    std::lock_guard lock(sMutex);
++    sResultFrame = id;
++    sResultChange = changed;
++}
++
++} // namespace android::renderengine
+diff --git a/libs/renderengine/include/renderengine/DisplaySettings.h b/libs/renderengine/include/renderengine/DisplaySettings.h
+index bb67e6b..94ce4f3 100644
+--- a/libs/renderengine/include/renderengine/DisplaySettings.h
++++ b/libs/renderengine/include/renderengine/DisplaySettings.h
+@@ -132,6 +132,13 @@ struct DisplaySettings {
+     // E-ink: compose into an offscreen surface that the pass reads directly, instead of
+     // snapshotting the client target (a full-frame copy per frame). debug.sf.eink.offscreen.
+     bool einkOffscreen = true;
++    // E-ink page tracking for SurfaceFlinger's EinkMotion (Reading), for the panel's frames
++    // only: 0 = none (screenshots, other displays); 1 = a frame for the panel in a page mode,
++    // kept as the reference for the next one; 2 = the same, and the share of 16x16 blocks that
++    // differ from the reference is measured (a frame EinkMotion holds back as a page turn);
++    // 3 = a frame for the panel outside a page mode (FAST, a reader's menu, Default): the
++    // reference is unknown from here on. The result: renderengine/EinkTrack.h.
++    int32_t einkTrack = 0;
+ 
+     bool einkPass() const { return einkRender >= 3; }
+ 
+@@ -199,7 +206,7 @@ static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings&
+             lhs.einkWhite16 == rhs.einkWhite16 && lhs.einkContour16 == rhs.einkContour16 &&
+             lhs.einkMinTone == rhs.einkMinTone &&
+             lhs.einkKnock == rhs.einkKnock && lhs.einkInvert == rhs.einkInvert &&
+-            lhs.einkOffscreen == rhs.einkOffscreen;
++            lhs.einkOffscreen == rhs.einkOffscreen && lhs.einkTrack == rhs.einkTrack;
+ }
+ 
+ static const char* orientation_to_string(uint32_t orientation) {
+diff --git a/libs/renderengine/include/renderengine/EinkTrack.h b/libs/renderengine/include/renderengine/EinkTrack.h
+new file mode 100644
+index 0000000..c8a601f
+--- /dev/null
++++ b/libs/renderengine/include/renderengine/EinkTrack.h
+@@ -0,0 +1,49 @@
++/*
++ * Copyright 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace android::renderengine {
++
++// E-ink page tracking: how much of the panel's picture a frame changed, measured on the composed
++// pixels by RenderEngine (skia/EinkPageTracker) for SurfaceFlinger's EinkMotion, which decides
++// from it whether a held page turn is a new page. What a frame asks for is
++// DisplaySettings::einkTrack. This is the channel between them; all of it is thread-safe.
++class EinkTrack {
++public:
++    // SurfaceFlinger, before a frame is composed: the frame's token.
++    static uint64_t beginFrame();
++    // SurfaceFlinger, after the frame was composed: the share of 16x16 blocks of the panel's
++    // picture it changed against the frame before it (0 = the same picture), or 1 when that is
++    // unknown (nothing was measured for this frame).
++    static float frameChange(uint64_t frame);
++    // CompositionEngine: the panel gets a picture the tracker has not seen (a reused client
++    // composition, a failed one). The frame's change and the next comparison are unknown.
++    static void invalidate();
++
++    // For the tracker: the frame being composed, and the number of invalidate() calls so far.
++    struct Frame {
++        uint64_t id = 0;
++        uint64_t epoch = 0;
++    };
++    static Frame currentFrame();
++    // For the tracker: the change it measured for frame `id` (1 = unknown).
++    static void publish(uint64_t id, float changed);
++};
++
++} // namespace android::renderengine
+diff --git a/libs/renderengine/skia/EinkPageTracker.cpp b/libs/renderengine/skia/EinkPageTracker.cpp
+new file mode 100644
+index 0000000..afb7461
+--- /dev/null
++++ b/libs/renderengine/skia/EinkPageTracker.cpp
+@@ -0,0 +1,148 @@
++/*
++ * Copyright 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#define ATRACE_TAG ATRACE_TAG_GRAPHICS
++
++#include "EinkPageTracker.h"
++
++#include <SkBlendMode.h>
++#include <SkCanvas.h>
++#include <SkImageInfo.h>
++#include <SkPaint.h>
++#include <SkRuntimeEffect.h>
++#include <SkSamplingOptions.h>
++#include <SkShader.h>
++#include <SkString.h>
++#include <SkTileMode.h>
++#include <common/trace.h>
++#include <log/log.h>
++#include <renderengine/EinkTrack.h>
++
++#include <vector>
++
++namespace android::renderengine::skia {
++
++namespace {
++
++// One output pixel per 16x16 block of the frame: white where any pixel of the block differs from
++// the reference by more than 1/255 in any channel. Both are compositions of the same pipeline, so
++// an app that draws the same page again gives the same pixels.
++const char* const kChangeSkSL = R"(
++    uniform shader a;
++    uniform shader b;
++    half4 main(float2 xy) {
++        float2 o = floor(xy) * 16.0 + 0.5;
++        half d = 0.0;
++        for (int y = 0; y < 16; y++) {
++            for (int x = 0; x < 16; x++) {
++                float2 p = o + float2(float(x), float(y));
++                half3 e = abs(a.eval(p).rgb - b.eval(p).rgb);
++                d = max(d, max(e.r, max(e.g, e.b)));
++            }
++        }
++        half c = d > 1.5 / 255.0 ? 1.0 : 0.0;
++        return half4(c, c, c, 1.0);
++    }
++)";
++
++} // namespace
++
++void EinkPageTracker::track(int32_t track, const sk_sp<SkImage>& frame, SkSurface* like) {
++    SFTRACE_CALL();
++    const EinkTrack::Frame current = EinkTrack::currentFrame();
++    if (track == 3 || !frame || !like) {
++        // Not a page mode (FAST, a reader's menu, Default), or nothing composed to keep: the next
++        // page after it is all new. Outside the page modes the surfaces are not kept either.
++        if (track == 3) {
++            reset();
++        } else {
++            mValid = false;
++        }
++        EinkTrack::publish(current.id, 1.f);
++        return;
++    }
++    const SkImageInfo info = like->imageInfo();
++    // A new size, or another GPU context (protected content): a new reference.
++    if (!mReference || mReference->width() != info.width() ||
++        mReference->height() != info.height() ||
++        mReference->recordingContext() != like->recordingContext()) {
++        mReference = like->makeSurface(info);
++        mValid = false;
++        if (!mReference) {
++            EinkTrack::publish(current.id, 1.f);
++            return;
++        }
++    }
++    // Comparable: the reference is the picture the panel got before this frame. Not after an
++    // invalidate (a reused or failed composition), nor when this frame is composed a second time
++    // (a missed composition-strategy prediction: the reference is its first composition).
++    const bool comparable = mValid && current.epoch == mEpoch && current.id != mFrame;
++    const float changed = track == 2 && comparable ? measure(frame, like) : 1.f;
++    SkPaint copy;
++    copy.setBlendMode(SkBlendMode::kSrc);
++    mReference->getCanvas()->drawImage(frame, 0, 0, SkSamplingOptions(), &copy);
++    mValid = true;
++    mFrame = current.id;
++    mEpoch = current.epoch;
++    EinkTrack::publish(current.id, changed);
++}
++
++void EinkPageTracker::reset() {
++    mReference.reset();
++    mMap.reset();
++    mValid = false;
++}
++
++float EinkPageTracker::measure(const sk_sp<SkImage>& frame, SkSurface* like) {
++    static const sk_sp<SkRuntimeEffect> sEffect = [] {
++        auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(kChangeSkSL));
++        LOG_ALWAYS_FATAL_IF(!effect, "e-ink change shader: %s", error.c_str());
++        return effect;
++    }();
++    const int w = (mReference->width() + 15) / 16;
++    const int h = (mReference->height() + 15) / 16;
++    const SkImageInfo mapInfo = SkImageInfo::MakeN32Premul(w, h);
++    if (!mMap || mMap->width() != w || mMap->height() != h ||
++        mMap->recordingContext() != like->recordingContext()) {
++        mMap = like->makeSurface(mapInfo);
++        if (!mMap) return 1.f;
++    }
++    {
++        // The snapshot is taken before the reference is drawn into again (no copy).
++        SkRuntimeShaderBuilder builder(sEffect);
++        const SkSamplingOptions nearest(SkFilterMode::kNearest);
++        builder.child("a") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, nearest);
++        builder.child("b") = mReference->makeImageSnapshot()->makeShader(SkTileMode::kClamp,
++                                                                         SkTileMode::kClamp,
++                                                                         nearest);
++        SkPaint paint;
++        paint.setShader(builder.makeShader());
++        paint.setBlendMode(SkBlendMode::kSrc);
++        mMap->getCanvas()->drawPaint(paint);
++    }
++    // Waits for this frame's composition: only for a frame EinkMotion holds back anyway.
++    std::vector<uint32_t> map(static_cast<size_t>(w) * static_cast<size_t>(h));
++    if (!mMap->readPixels(mapInfo, map.data(), static_cast<size_t>(w) * sizeof(uint32_t), 0, 0)) {
++        return 1.f;
++    }
++    size_t count = 0;
++    for (const uint32_t px : map) {
++        if ((px & 0xffu) > 0x7fu) count++;
++    }
++    return static_cast<float>(count) / static_cast<float>(map.size());
++}
++
++} // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/EinkPageTracker.h b/libs/renderengine/skia/EinkPageTracker.h
+new file mode 100644
+index 0000000..a01ad52
+--- /dev/null
++++ b/libs/renderengine/skia/EinkPageTracker.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <SkImage.h>
++#include <SkRefCnt.h>
++#include <SkSurface.h>
++
++#include <cstdint>
++
++namespace android::renderengine::skia {
++
++// E-ink page tracking (DisplaySettings::einkTrack, renderengine/EinkTrack.h): keeps the panel's
++// last composed picture as the reference and, for a frame that asks for it, measures the share of
++// 16x16 blocks that differ from it. Used by SkiaRenderEngine under its rendering mutex.
++class EinkPageTracker {
++public:
++    // A composition for the panel: `track` is its DisplaySettings::einkTrack (1 = keep, 2 =
++    // measure and keep, 3 = not a page mode: forget the reference), `frame` the composed picture
++    // (null: none), `like` the client target (for new surfaces in its GPU context). Publishes the
++    // result for the frame being composed (EinkTrack::publish).
++    void track(int32_t track, const sk_sp<SkImage>& frame, SkSurface* like);
++    // Lets go of the surfaces (before the GPU contexts go away).
++    void reset();
++
++private:
++    float measure(const sk_sp<SkImage>& frame, SkSurface* like);
++
++    sk_sp<SkSurface> mReference; // the panel's last composed picture
++    bool mValid = false;
++    uint64_t mFrame = 0; // the EinkTrack frame and epoch the reference is from
++    uint64_t mEpoch = 0;
++    sk_sp<SkSurface> mMap; // one pixel per 16x16 block of a comparison
++};
++
++} // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index 9a43911..45e2e0c 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -373,6 +373,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
+     // before ~SkiaGpuContext is called.
+     mTextureCleanupMgr.setDeferredStatus(false);
+     mTextureCleanupMgr.cleanup();
++    mEinkPageTracker.reset(); // its surfaces belong to the contexts
+ 
+     // ~SkiaGpuContext must be called before GPU API contexts are torn down.
+     mContext.reset();
+@@ -1695,7 +1696,12 @@ void SkiaRenderEngine::drawLayersInternal(
+             paint.setBlendMode(SkBlendMode::kSrc);
+             dstCanvas->drawImage(frame, 0, 0, SkSamplingOptions(), &paint);
+         }
++        if (display.einkTrack != 0) {
++            mEinkPageTracker.track(display.einkTrack, frame, dstSurface.get());
++        }
+         activeSurface = dstSurface;
++    } else if (display.einkTrack != 0) {
++        mEinkPageTracker.track(display.einkTrack, nullptr, nullptr); // nothing composed to keep
+     }
+ 
+     mCapture->endCapture();
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index b9092be..7d6558d 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -34,6 +34,7 @@
+ 
+ #include "AutoBackendTexture.h"
+ #include "BoxShadowUtils.h"
++#include "EinkPageTracker.h"
+ #include "RenderDocUtils.h"
+ #include "android-base/macros.h"
+ #include "compat/SkiaGpuContext.h"
+@@ -221,6 +222,8 @@ private:
+     // Mutex guarding rendering operations, so that internal state related to
+     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.
+     mutable std::mutex mRenderingMutex;
++    // E-ink page tracking (DisplaySettings::einkTrack).
++    EinkPageTracker mEinkPageTracker GUARDED_BY(mRenderingMutex);
+ 
+     // Same as mContext, but for protected content (eg. DRM)
+     unique_ptr<SkiaGpuContext> mProtectedContext;
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index c5faf87..edb0e95 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -151,6 +151,9 @@ protected:
+ public:
+     // E-ink: the input method is on screen (EinkMotion, for debug.sf.eink.fast_full).
+     static void setEinkImeVisible(bool visible);
++    // E-ink: the panel's page tracking for the next composition (EinkMotion), its
++    // renderengine::DisplaySettings::einkTrack: 0 = none, 1 = keep, 2 = measure, 3 = forget.
++    static void setEinkPageTracking(int32_t track);
+ protected:
+     mutable int32_t mLastEinkDamagePad = 0;
+     virtual renderengine::DisplaySettings generateClientCompositionDisplaySettings(
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index d42a8e2..ee5ca40 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -49,6 +49,7 @@
+ #pragma clang diagnostic ignored "-Wconversion"
+ 
+ #include <renderengine/DisplaySettings.h>
++#include <renderengine/EinkTrack.h>
+ #include <renderengine/RenderEngine.h>
+ 
+ // TODO(b/129481165): remove the #pragma below and fix conversion issues
+@@ -1471,6 +1472,8 @@ std::optional<base::unique_fd> Output::composeSurfaces(
+                                                    clientCompositionLayers)) {
+             SFTRACE_NAME("ClientCompositionCacheHit");
+             outputCompositionState.reusedClientComposition = true;
++            // E-ink page tracking: this picture was composed before, not necessarily last.
++            if (clientCompositionDisplay.einkTrack != 0) renderengine::EinkTrack::invalidate();
+             setExpensiveRenderingExpected(false);
+             // b/239944175 pass the fence associated with the buffer.
+             return base::unique_fd(std::move(fd));
+@@ -1513,6 +1516,9 @@ std::optional<base::unique_fd> Output::composeSurfaces(
+         // If rendering was not successful, remove the request from the cache.
+         mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
+     }
++    if (clientCompositionDisplay.einkTrack != 0 && fenceStatus(fenceResult) != NO_ERROR) {
++        renderengine::EinkTrack::invalidate(); // the tracker kept a picture that was not shown
++    }
+     const auto fence = std::move(fenceResult).value_or(Fence::NO_FENCE);
+     if (isPowerHintSessionEnabled()) {
+         if (fence != Fence::NO_FENCE && fence->isValid() &&
+@@ -1706,6 +1712,9 @@ EinkTunables loadEinkTunables() {
+ 
+ // The in-process keyboard state from EinkMotion (Output::setEinkImeVisible).
+ std::atomic<bool> sEinkImeVisible{false};
++// The panel's page tracking for the next composition, from EinkMotion
++// (Output::setEinkPageTracking, renderengine::DisplaySettings::einkTrack).
++std::atomic<int32_t> sEinkPageTracking{0};
+ 
+ EinkEnhance getEinkEnhance(bool trackKernelDither) {
+     static std::mutex sMutex;
+@@ -1907,6 +1916,10 @@ void Output::setEinkImeVisible(bool visible) {
+     sEinkImeVisible.store(visible, std::memory_order_relaxed);
+ }
+ 
++void Output::setEinkPageTracking(int32_t track) {
++    sEinkPageTracking.store(track, std::memory_order_relaxed);
++}
++
+ void Output::applyEinkEnhance(renderengine::DisplaySettings& settings, bool trackKernelDither,
+                               int32_t* outDamagePad) {
+     const EinkEnhance eink = getEinkEnhance(trackKernelDither);
+@@ -1937,6 +1950,8 @@ void Output::applyEinkEnhance(renderengine::DisplaySettings& settings, bool trac
+     settings.einkKnock = eink.knock;
+     settings.einkInvert = eink.invert;
+     settings.einkOffscreen = eink.offscreen;
++    settings.einkTrack =
++            trackKernelDither ? sEinkPageTracking.load(std::memory_order_relaxed) : 0;
+ }
+ 
+ std::vector<LayerFE::LayerSettings> Output::generateClientCompositionRequests(
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index d8cefd1..757a5d7 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -131,6 +131,9 @@ void EinkMotion::reloadTunables() {
+     // The waveform a page is shown in when the page mode itself doesn't clear ghosts (HD): GC16
+     // (CLEAN), so every page of a book starts from a clean panel. 0 = in the page mode.
+     c.pageFlash = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.page_flash", 0xb0);
++    c.pageChange = std::min(100u, base::GetUintProperty<uint32_t>(
++                                          "debug.sf.eink_motion.page_change_pct", 5u)) /
++            100.f;
+     c.readingBars = base::GetBoolProperty("debug.sf.eink_motion.reading_bars", true);
+     c.barsMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_bars_mode", 0xb3);
+     if (isPageMode(c.barsMode)) c.readingBars = false;
+@@ -262,6 +265,7 @@ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
+     mFreezeForSleep = false;
+     mFreezeForUnlock = false;
+     mFreezeStart = now;
++    mTurnChange = 0.f; // this frame's change comes with its onComposed
+     base::SetProperty(kDisableCommitProperty, "1");
+     mCondition.notify_one();
+ }
+@@ -361,8 +365,36 @@ void EinkMotion::applySleepMode() {
+     mSleepModeSet = true;
+ }
+ 
++void EinkMotion::onComposed(float changed) {
++    std::lock_guard lock(mMutex);
++    mComposePending = false;
++    // The frames of a held page turn: their changes add up (each is measured against the frame
++    // before it, so the sum is at least what changed against the page on the panel).
++    if (mFrozen && mFreezeForTurn) mTurnChange += changed;
++    mCondition.notify_one();
++}
++
+ void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible) {
+     std::lock_guard lock(mMutex);
++    mComposePending = true;
++    compositeLocked(imeVisible, damage, barsVisible);
++    // A picture shown outside a page mode (FAST, a reader's menu, Default), or held for sleep,
++    // waking up or unlocking (those go out in their own one-shot, NORMAL when waking up): the
++    // panel no longer shows a page.
++    const bool pageMode = isPageMode(readMode());
++    if (!pageMode || (mFrozen && !mFreezeForTurn)) mPageShown = false;
++    // Page tracking for this composition (onComposed): while the panel shows a page, the composed
++    // picture is kept as the reference and a frame of a held page turn is measured against it.
++    // Otherwise the reference is unknown, so the next page turn is a full page update: unchanged
++    // or small changes are only taken as such on a page. None at all with page_change_pct 0.
++    const int32_t track = mConfig.pageChange <= 0.f ? 0
++            : !pageMode || !mPageShown              ? 3
++            : mFrozen && mFreezeForTurn             ? 2
++                                                    : 1;
++    compositionengine::impl::Output::setEinkPageTracking(track);
++}
++
++void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible) {
+     reloadConfigIfChanged();
+     const nsecs_t now = systemTime();
+     mBarsVisible = barsVisible;
+@@ -576,11 +608,23 @@ void EinkMotion::threadLoop() {
+                 continue;
+             }
+             const bool moving = now < quietAt;
++            // The last held frame's measurement comes with its composition (onComposed): wait
++            // for it, bounded; without it the change is unknown, a page.
++            if (!moving && mComposePending) {
++                const nsecs_t until = due + ms2ns(100);
++                if (now < until) {
++                    mCondition.wait_for(lock, std::chrono::nanoseconds(
++                                                      std::min(until - now, ms2ns(5))));
++                    continue;
++                }
++                mTurnChange = 1.f;
++            }
+             mFrozen = false;
+             mFreezeForTurn = false;
+             // The composer lost the damage of the frames it held back: the first picture after
+             // the hold goes out with the one-shot, in the mode it is meant for.
+-            if (moving && !isFast(mTurnBase)) {
++            const bool toFast = moving && !isFast(mTurnBase);
++            if (toFast) {
+                 // Longer motion (an animated scroll, a finger): FAST from here, then the usual
+                 // settle into the page mode.
+                 mBase = mTurnBase;
+@@ -590,21 +634,47 @@ void EinkMotion::threadLoop() {
+                 mMotionEnd = now;
+                 mTouchHoldSince = 0;
+                 base::SetProperty(kForceModeProperty, std::to_string(mConfig.fastMode));
+-            } else {
+-                // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the
+-                // composer's current mode).
+-                base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(mTurnBase)));
++            }
++            // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the composer's
++            // current mode). Measured on the composed pixels (onComposed), in a page mode: the
++            // same picture again (Kindle draws its page again once a minute) is no update at
++            // all; a small change after page-mode updates only (a footer, a progress line) is
++            // shown in the page mode itself, HD, without a flash. Anything after FAST or a
++            // reader's menu measures as all changed (the reference is unknown): a page, clean.
++            uint32_t show = toFast ? 0 : pageWaveform(mTurnBase);
++            const char* what = moving ? "still moving, fast, then" : "shown in";
++            bool asPage = !toFast && isPageMode(mTurnBase);
++            // Only on a page: after anything else the panel needs the page in full.
++            if (!moving && mConfig.pageChange > 0.f && isPageMode(mTurnBase) && mPageShown) {
++                if (mTurnChange <= 0.f) {
++                    show = 0;
++                    asPage = false;
++                    what = "unchanged, not shown, in";
++                } else if (mTurnChange < mConfig.pageChange) {
++                    show = mTurnBase;
++                    asPage = false;
++                    what = "small change, shown in";
++                }
++            }
++            if (!toFast) {
++                if (show != 0) {
++                    base::SetProperty(kForceModeProperty, std::to_string(show));
++                }
+                 mStreak = 0;
+                 mLastMotionFrame = 0;
+             }
++            if (asPage) mPageShown = true;
+             mSettleArmed = now;
+             mTurnReleased = now;
+             base::SetProperty(kDisableCommitProperty, "0");
+-            ALOGI("page turn held %d ms: %s 0x%x", static_cast<int>(ns2ms(now - mFreezeStart)),
+-                  moving ? "still moving, fast, then" : "shown in",
+-                  moving ? mTurnBase : pageWaveform(mTurnBase));
++            ALOGI("page turn held %d ms: %s 0x%x (changed %.1f%%)",
++                  static_cast<int>(ns2ms(now - mFreezeStart)), what,
++                  moving || show == 0 ? mTurnBase : show, mTurnChange * 100.f);
+             mLastFrame = 0; // the repaint must not count as motion
+-            const auto repaint = mRepaint;
++            // Unchanged: the panel shows this picture already, and a repaint without new buffers
++            // and without a one-shot would not reach it (it would only be composed, and counted
++            // as an update by the kernel-dither mirror in Output).
++            const auto repaint = toFast || show != 0 ? mRepaint : nullptr;
+             lock.unlock();
+             if (repaint) repaint();
+             lock.lock();
+@@ -666,6 +736,7 @@ void EinkMotion::threadLoop() {
+                 writeMode(pageBase);
+                 base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(pageBase)));
+                 mTurnReleased = now;
++                mPageShown = true;
+             }
+             // The screen has settled: show it in one update.
+             base::SetProperty(kDisableCommitProperty, "0");
+@@ -732,6 +803,7 @@ void EinkMotion::threadLoop() {
+                 base::SetProperty(kForceModeProperty,
+                                   std::to_string(mBase != 0 ? pageWaveform(mBase) : 0xb2));
+                 mSettleArmed = now;
++                if (isPageMode(mBase)) mPageShown = true;
+             }
+         }
+         mFast = false;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 71308c1..8c5c8e7 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -64,6 +64,13 @@ public:
+     // status bar is on screen (an app showing a page full screen hides it).
+     void onComposite(bool imeVisible, float damage = 1.f, bool barsVisible = false);
+ 
++    // Called on the main thread after each composite has been composed (after every
++    // onComposite): changed is the share of the panel's picture that differs from the frame
++    // before, measured on the composed pixels in 16x16 blocks (0 = the same picture, 1 = all or
++    // unknown). A page turn held back shows nothing when it changed nothing, and in its page
++    // mode (no flash) when it changed only a little on a clean page.
++    void onComposed(float changed);
++
+ private:
+     EinkMotion();
+ 
+@@ -110,6 +117,12 @@ private:
+         // A page in HD is shown in this waveform (debug.sf.eink_motion.page_flash, default
+         // 0xb0 GC16; 0 = in HD): no ghosting on pages, no flash for anything else.
+         uint32_t pageFlash = 0xb0;
++        // A held page turn that changed less than this share of the picture (16x16 blocks,
++        // debug.sf.eink_motion.page_change_pct, default 5; 0 = always a page) is not a new page:
++        // a footer or a progress line, shown in the page mode (HD) without a flash; one that
++        // changed nothing is not shown at all. A footer-sized change measures about 1.4 %, a
++        // Kindle page about 50 %.
++        float pageChange = 0.05f;
+ 
+         // Sleep screen (see the class comment). vendor.xrz.hibreak_sleep is set by
+         // system_server; the rest are debug.sf.eink_sleep.* for tuning without a build.
+@@ -146,6 +159,8 @@ private:
+     static bool isPageMode(uint32_t mode);
+     uint32_t pageWaveform(uint32_t mode) const;
+     void beginTurnHold(uint32_t turnBase, nsecs_t now);
++    // onComposite's work, under mMutex.
++    void compositeLocked(bool imeVisible, float damage, bool barsVisible);
+     void threadLoop();
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
+     void beginUnlockHold(nsecs_t now);
+@@ -198,6 +213,9 @@ private:
+     uint32_t mTurnBase = 0;       // the page mode the held animation is shown in
+     uint32_t mTurnBaseSerial = 0; // global_refresh_mode's serial when the hold began
+     nsecs_t mTurnReleased = 0;    // when the last hold was let go
++    float mTurnChange = 0.f;      // the held frames' measured change, summed (onComposed)
++    bool mComposePending = false; // onComposite came, its onComposed not yet
++    bool mPageShown = false;      // the panel's last whole picture went out as a page
+     nsecs_t mFreezeStart = 0;
+     bool mSleepModeSet = false;   // the property holds our sleep mode
+     uint32_t mSleepBase = 0;      // the mode to put back when waking up
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 2d9a08b..f2f400d 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -85,6 +85,7 @@
+ #include <private/android_filesystem_config.h>
+ #include <private/gui/SyncFeatures.h>
+ #include <processgroup/processgroup.h>
++#include <renderengine/EinkTrack.h>
+ #include <renderengine/RenderEngine.h>
+ #include <renderengine/impl/ExternalTexture.h>
+ #include <scheduler/FrameTargeter.h>
+@@ -3305,8 +3306,18 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+         EinkMotion::get().onComposite(imeVisible, std::min(1.f, changed / screen), barsVisible);
+     }
+ 
++    // E-ink page tracking (renderengine/EinkTrack.h): this frame's token, for its result.
++    const uint64_t einkFrame = EinkMotion::enabled() ? renderengine::EinkTrack::beginFrame() : 0;
++
+     mCompositionEngine->present(mainThreadRefreshArgs);
+ 
++    if (EinkMotion::enabled()) {
++        // How much of the panel's picture this frame changed, measured on the composed pixels:
++        // an app that draws the same page again (Kindle, once a minute) changes nothing. Nothing
++        // measured (no page tracking, nothing composed for the panel): unknown, 1.
++        EinkMotion::get().onComposed(renderengine::EinkTrack::frameChange(einkFrame));
++    }
++
+     finalizeReadback(mainThreadRefreshArgs.outputs);
+ 
+     ftl::Flags<adpf::Workload> compositedWorkload;

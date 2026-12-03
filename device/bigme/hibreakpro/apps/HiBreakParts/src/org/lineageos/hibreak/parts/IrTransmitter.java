@@ -11,8 +11,8 @@ import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.util.List;
 
 /**
@@ -32,9 +32,13 @@ final class IrTransmitter extends Binder {
     private static final long FRAME_GAP_MS = 120;
     // Repeat codes only re-send the last frame if it was sent this recently (a held key).
     private static final long REPEAT_WINDOW_MS = 1000;
+    // Bound worst-case Binder hold time while ConsumerIrService holds mHalLock.
+    private static final int MAX_PATTERN_LEN = 4096;
+    private static final int MAX_FRAMES = 12;
 
     private NecIr.Frame mLast;
     private long mLastAt;
+    private long mNextSendAt;
 
     static void register() {
         try {
@@ -50,32 +54,49 @@ final class IrTransmitter extends Binder {
         if (code != FIRST_CALL_TRANSACTION) return super.onTransact(code, data, reply, flags);
         data.enforceInterface(DESCRIPTOR);
         if (Binder.getCallingUid() != Process.SYSTEM_UID) {
-            reply.writeException(new SecurityException("system_server only"));
+            if (reply != null) reply.writeException(new SecurityException("system_server only"));
             return true;
         }
         int carrier = data.readInt();
         int[] pattern = data.createIntArray();
         transmit(carrier, pattern);
-        reply.writeNoException();
+        if (reply != null) reply.writeNoException();
         return true;
     }
 
     private synchronized void transmit(int carrier, int[] pattern) {
-        List<NecIr.Frame> decoded = pattern == null ? null : NecIr.decode(pattern);
-        if (decoded == null) {
-            Log.i(TAG, "not NEC, nothing sent (" + carrier + " Hz, "
+        if (pattern == null || pattern.length == 0 || pattern.length > MAX_PATTERN_LEN) {
+            Log.i(TAG, "ignored pattern (" + carrier + " Hz, "
                     + (pattern == null ? 0 : pattern.length) + " durations)");
             return;
         }
+        List<NecIr.Frame> decoded = NecIr.decode(pattern);
+        if (decoded == null) {
+            Log.i(TAG, "not NEC, nothing sent (" + carrier + " Hz, "
+                    + pattern.length + " durations)");
+            return;
+        }
+        if (carrier < 34000 || carrier > 42000) {
+            Log.w(TAG, "unusual NEC carrier " + carrier + " Hz; chip sends at 38 kHz");
+        }
         long now = SystemClock.uptimeMillis();
         NecIr.Frame last = now - mLastAt <= REPEAT_WINDOW_MS ? mLast : null;
-        try (RandomAccessFile f = new RandomAccessFile(DEV, "rw")) {
-            for (NecIr.Frame frame : NecIr.toSend(decoded, last)) {
+        List<NecIr.Frame> frames = NecIr.toSend(decoded, last);
+        if (frames.isEmpty()) return;
+        if (frames.size() > MAX_FRAMES) {
+            Log.w(TAG, "truncating " + frames.size() + " NEC frames to " + MAX_FRAMES);
+            frames = frames.subList(0, MAX_FRAMES);
+        }
+        try (FileOutputStream f = new FileOutputStream(DEV)) {
+            for (NecIr.Frame frame : frames) {
+                long wait = mNextSendAt - SystemClock.uptimeMillis();
+                if (wait > 0) SystemClock.sleep(wait);
                 f.write(NecIr.libraryFrame(frame));
-                Log.i(TAG, "sent " + frame);
-                SystemClock.sleep(FRAME_GAP_MS);
+                long sentAt = SystemClock.uptimeMillis();
                 mLast = frame;
-                mLastAt = SystemClock.uptimeMillis();
+                mLastAt = sentAt;
+                mNextSendAt = sentAt + FRAME_GAP_MS;
+                Log.i(TAG, "sent " + frame);
             }
         } catch (IOException e) {
             Log.e(TAG, "cannot write " + DEV, e);

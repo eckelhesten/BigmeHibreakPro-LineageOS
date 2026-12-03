@@ -62,7 +62,9 @@ public class KeyHandler implements DeviceKeyHandler {
     private boolean mTorchCallbackRegistered;
     private int mTorchRetries;
     private boolean mTorchRetryScheduled;
+    private final Object mWakeLockLock = new Object();
     private PowerManager.WakeLock mWakeLock;
+    private int mWakeLockCount;
     private final Runnable mRetryInitTorch = () -> {
         mTorchRetryScheduled = false;
         initTorch();
@@ -105,15 +107,16 @@ public class KeyHandler implements DeviceKeyHandler {
         if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
             // Awake until the action has run: with the screen off (the flashlight, the camera)
             // the CPU could suspend between the key and the background thread.
-            final PowerManager.WakeLock wl = wakeLock();
-            if (wl != null) wl.acquire(5000);
-            mHandler.post(() -> {
+            acquireWakeLock();
+            if (!mHandler.post(() -> {
                 try {
                     run(setting);
                 } finally {
-                    if (wl != null && wl.isHeld()) wl.release();
+                    releaseWakeLock();
                 }
-            });
+            })) {
+                releaseWakeLock();
+            }
         }
         return null;
     }
@@ -157,15 +160,32 @@ public class KeyHandler implements DeviceKeyHandler {
         }
     }
 
-    private PowerManager.WakeLock wakeLock() {
-        if (mWakeLock == null) {
-            PowerManager pm = mContext.getSystemService(PowerManager.class);
-            if (pm == null) return null;
-            mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hibreak:sidekey");
-            // One per press: each release ends its own acquire.
-            mWakeLock.setReferenceCounted(true);
+    private void acquireWakeLock() {
+        synchronized (mWakeLockLock) {
+            if (mWakeLock == null) {
+                PowerManager pm = mContext.getSystemService(PowerManager.class);
+                if (pm == null) return;
+                mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "hibreak:sidekey");
+                // Non-reference-counted with our own active counter: avoids an under-lock
+                // RuntimeException in system_server if the 5 s timeout fires concurrently.
+                mWakeLock.setReferenceCounted(false);
+            }
+            mWakeLockCount++;
+            mWakeLock.acquire(5000);
         }
-        return mWakeLock;
+    }
+
+    private void releaseWakeLock() {
+        synchronized (mWakeLockLock) {
+            if (mWakeLockCount > 0) mWakeLockCount--;
+            if (mWakeLockCount == 0 && mWakeLock != null && mWakeLock.isHeld()) {
+                try {
+                    mWakeLock.release();
+                } catch (RuntimeException ignored) {
+                    // Timeout may have released concurrently.
+                }
+            }
+        }
     }
 
     private void resolveKeypad() {
@@ -374,7 +394,16 @@ public class KeyHandler implements DeviceKeyHandler {
                 if (mTorchCallbackRegistered) {
                     // The callback reports the torch's state (someone else may have turned it on)
                     // on this thread, after this message: toggle after that, not from false.
-                    mHandler.post(this::toggleTorch);
+                    acquireWakeLock();
+                    if (!mHandler.post(() -> {
+                        try {
+                            toggleTorch();
+                        } finally {
+                            releaseWakeLock();
+                        }
+                    })) {
+                        releaseWakeLock();
+                    }
                     return;
                 }
             }

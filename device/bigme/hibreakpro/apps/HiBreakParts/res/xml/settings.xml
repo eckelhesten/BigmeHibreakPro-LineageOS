@@ -64,12 +64,14 @@
             android:title="@string/key_f1"
             android:entries="@array/key_action_entries"
             android:entryValues="@array/key_action_values"
-            android:defaultValue="eink_refresh" />
+            android:defaultValue="eink_refresh"
+            android:persistent="false" />
         <ListPreference
             android:key="key_f2"
             android:title="@string/key_f2"
             android:entries="@array/key_action_entries"
             android:entryValues="@array/key_action_values"
-            android:defaultValue="ringer" />
+            android:defaultValue="ringer"
+            android:persistent="false" />
     </PreferenceCategory>
 </PreferenceScreen>

@@ -1,4 +1,4 @@
-From 5226704407038e41ed3ce9e8352ad0775958f901 Mon Sep 17 00:00:00 2001
+From b4c88a4052c21812e112c6839e120558e4f21916 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Mon, 30 Nov 2026 21:54:05 +0100
 Subject: [PATCH] Contacts: readable colours on e-ink panels
@@ -28,18 +28,19 @@ it, and today it makes the page white in dark mode too.
 
 Change-Id: I90cc8296cf4b78ff619f198c8a450113e05b9442
 ---
- .../contacts/activities/PeopleActivity.java   | 10 ++
- .../contacts/drawer/DrawerAdapter.java        | 19 +++-
- .../contacts/editor/EditorUiUtils.java        |  6 +-
- .../lettertiles/LetterTileDrawable.java       | 51 +++++++++-
- .../quickcontact/QuickContactActivity.java    | 15 ++-
- src/com/android/contacts/util/EinkUi.java     | 97 +++++++++++++++++++
- .../contacts/util/MaterialColorMapUtils.java  | 16 +++
- 7 files changed, 207 insertions(+), 7 deletions(-)
+ .../contacts/activities/PeopleActivity.java   |  14 +++
+ .../contacts/drawer/DrawerAdapter.java        |  60 ++++++++++-
+ .../contacts/drawer/DrawerFragment.java       |   4 +
+ .../contacts/editor/EditorUiUtils.java        |   6 +-
+ .../lettertiles/LetterTileDrawable.java       |  84 +++++++++++++--
+ .../quickcontact/QuickContactActivity.java    |  14 ++-
+ src/com/android/contacts/util/EinkUi.java     | 100 ++++++++++++++++++
+ .../contacts/util/MaterialColorMapUtils.java  |  16 +++
+ 8 files changed, 284 insertions(+), 14 deletions(-)
  create mode 100644 src/com/android/contacts/util/EinkUi.java
 
 diff --git a/src/com/android/contacts/activities/PeopleActivity.java b/src/com/android/contacts/activities/PeopleActivity.java
-index 62dc48e..35f62f0 100644
+index 62dc48e..fd6f04c 100644
 --- a/src/com/android/contacts/activities/PeopleActivity.java
 +++ b/src/com/android/contacts/activities/PeopleActivity.java
 @@ -38,6 +38,7 @@ import android.provider.ContactsContract.Intents;
@@ -50,16 +51,20 @@ index 62dc48e..35f62f0 100644
  import com.google.android.material.snackbar.Snackbar;
  import androidx.core.content.ContextCompat;
  import androidx.localbroadcastmanager.content.LocalBroadcastManager;
-@@ -377,6 +378,15 @@ public class PeopleActivity extends AppCompatContactsActivity implements
+@@ -377,6 +378,19 @@ public class PeopleActivity extends AppCompatContactsActivity implements
          // Set up hamburger button.
          mDrawerLayout = (DrawerLayout) findViewById(R.id.drawer_layout);
          mDrawerFragment = (DrawerFragment) getFragmentManager().findFragmentById(R.id.drawer);
 +        if (EinkUi.ENABLED) {
 +            // E-ink: the scrim behind the open drawer is a grey dither on the panel. None, and
-+            // an ink line along the drawer's edge instead.
++            // an ink line along the drawer's edge instead. Disable HWUI ForceDark on the drawer
++            // so it does not double-invert our white-in-dark-mode edge and selection ring back to
++            // black on the darkened drawer; DrawerFragment/DrawerAdapter supply explicit ink/paper.
 +            mDrawerLayout.setScrimColor(Color.TRANSPARENT);
 +            final View drawer = findViewById(R.id.drawer);
 +            if (drawer != null) {
++                drawer.setForceDarkAllowed(false);
++                drawer.setBackgroundColor(EinkUi.paper(getResources()));
 +                drawer.setForeground(EinkUi.drawerEdge(getResources()));
 +            }
 +        }
@@ -67,7 +72,7 @@ index 62dc48e..35f62f0 100644
                  R.string.navigation_drawer_open, R.string.navigation_drawer_close);
          mDrawerLayout.setDrawerListener(mToggle);
 diff --git a/src/com/android/contacts/drawer/DrawerAdapter.java b/src/com/android/contacts/drawer/DrawerAdapter.java
-index f6898b5..c453c5d 100644
+index f6898b5..8363bea 100644
 --- a/src/com/android/contacts/drawer/DrawerAdapter.java
 +++ b/src/com/android/contacts/drawer/DrawerAdapter.java
 @@ -36,6 +36,7 @@ import com.android.contacts.list.ContactListFilter;
@@ -78,7 +83,7 @@ index f6898b5..c453c5d 100644
  import com.android.contacts.util.ImplicitIntentsUtil;
  import com.android.contacts.util.SharedPreferenceUtil;
  import com.android.contactsbind.HelpUtils;
-@@ -245,6 +246,18 @@ public class DrawerAdapter extends BaseAdapter {
+@@ -245,10 +246,43 @@ public class DrawerAdapter extends BaseAdapter {
          throw new IllegalStateException("Unknown drawer item " + drawerItem);
      }
  
@@ -94,10 +99,35 @@ index f6898b5..c453c5d 100644
 +        item.setActivated(activated);
 +    }
 +
++    /**
++     * Applies explicit paper/ink colours to static drawer surfaces (spacers, headers, dividers)
++     * because PeopleActivity disables HWUI ForceDark on the drawer subtree.
++     */
++    private static void applyEinkDrawerSurface(View view) {
++        if (!EinkUi.ENABLED) {
++            return;
++        }
++        final android.content.res.Resources res = view.getResources();
++        final int paper = EinkUi.paper(res);
++        view.setBackgroundColor(paper);
++        final View divider = view.findViewById(R.id.divider_top);
++        if (divider != null) {
++            if (divider.getParent() instanceof View && divider.getParent() != view) {
++                ((View) divider.getParent()).setBackgroundColor(paper);
++            }
++            divider.setBackgroundColor(EinkUi.ink(res));
++        }
++    }
++
      private View getBaseItemView(@LayoutRes int layoutResID, View result,ViewGroup parent) {
          if (result == null) {
              result = mInflater.inflate(layoutResID, parent, false);
-@@ -264,7 +277,7 @@ public class DrawerAdapter extends BaseAdapter {
+         }
++        applyEinkDrawerSurface(result);
+         return result;
+     }
+ 
+@@ -264,7 +298,7 @@ public class DrawerAdapter extends BaseAdapter {
          final boolean showWelcomeBadge = !SharedPreferenceUtil.isWelcomeCardDismissed(mActivity);
          newBadge.setVisibility(item.contactsView == ContactsView.ASSISTANT && showWelcomeBadge
                  ? View.VISIBLE : View.GONE);
@@ -106,7 +136,32 @@ index f6898b5..c453c5d 100644
          updateSelectedStatus(titleView, iconView, item.contactsView == mSelectedView);
          result.setId(item.id);
          return result;
-@@ -340,7 +353,7 @@ public class DrawerAdapter extends BaseAdapter {
+@@ -276,6 +310,10 @@ public class DrawerAdapter extends BaseAdapter {
+         }
+         final TextView textView = (TextView) result.findViewById(R.id.title);
+         textView.setText(item.text);
++        if (EinkUi.ENABLED) {
++            applyEinkDrawerSurface(result);
++            textView.setTextColor(EinkUi.ink(mActivity.getResources()));
++        }
+         result.setId(item.id);
+         return result;
+     }
+@@ -322,6 +360,13 @@ public class DrawerAdapter extends BaseAdapter {
+         }
+         // Apply setTextAppearance to title only.
+         updateSelectedStatus(title, icon, false);
++        if (EinkUi.ENABLED) {
++            summary.setTextColor(EinkUi.ink(mActivity.getResources()));
++            if (profile.HasProfile()
++                    && (profile.getPhotoId() != 0 || profile.getPhotoUri() != null)) {
++                icon.clearColorFilter();
++            }
++        }
+         result.setTag(profile.HasProfile() ? profile.getContactId() : -1);
+         return result;
+     }
+@@ -340,7 +385,7 @@ public class DrawerAdapter extends BaseAdapter {
          final boolean activated = groupListItem.getGroupId() == mSelectedGroupId &&
                  mSelectedView == ContactsView.GROUP_VIEW;
          updateSelectedStatus(title, icon, activated);
@@ -115,7 +170,16 @@ index f6898b5..c453c5d 100644
  
          result.setTag(groupListItem);
          result.setContentDescription(
-@@ -369,7 +382,7 @@ public class DrawerAdapter extends BaseAdapter {
+@@ -363,13 +408,16 @@ public class DrawerAdapter extends BaseAdapter {
+                 && mSelectedView == ContactsView.ACCOUNT_VIEW;
+         textView.setTextAppearance(mActivity, activated
+                 ? TYPEFACE_STYLE_ACTIVATE : TYPEFACE_STYLE_INACTIVE);
++        if (EinkUi.ENABLED) {
++            textView.setTextColor(EinkUi.ink(mActivity.getResources()));
++        }
+ 
+         final ImageView icon = (ImageView) result.findViewById(R.id.icon);
+         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
          icon.setImageDrawable(displayableAccount.getIcon());
  
          result.setTag(account);
@@ -124,6 +188,41 @@ index f6898b5..c453c5d 100644
          result.setContentDescription(
                  displayableAccount.getTypeLabel() + " " + item.account.accountName);
          return result;
+@@ -397,6 +445,12 @@ public class DrawerAdapter extends BaseAdapter {
+     private void updateSelectedStatus(TextView textView, ImageView imageView, boolean activated) {
+         textView.setTextAppearance(mActivity, activated
+                 ? TYPEFACE_STYLE_ACTIVATE : TYPEFACE_STYLE_INACTIVE);
++        if (EinkUi.ENABLED) {
++            final int ink = EinkUi.ink(mActivity.getResources());
++            textView.setTextColor(ink);
++            imageView.setColorFilter(ink, PorterDuff.Mode.SRC_ATOP);
++            return;
++        }
+         if (activated) {
+             imageView.setColorFilter(mActivity.getResources().getColor(R.color.primary_color),
+                     PorterDuff.Mode.SRC_ATOP);
+diff --git a/src/com/android/contacts/drawer/DrawerFragment.java b/src/com/android/contacts/drawer/DrawerFragment.java
+index 2bcfa25..6bc00d5 100644
+--- a/src/com/android/contacts/drawer/DrawerFragment.java
++++ b/src/com/android/contacts/drawer/DrawerFragment.java
+@@ -51,6 +51,7 @@ import com.android.contacts.model.account.AccountsLoader.AccountsListener;
+ import com.android.contacts.profile.ProfileLoader;
+ import com.android.contacts.profile.ProfileLoader.ProfileQuery;
+ import com.android.contacts.util.AccountFilterUtil;
++import com.android.contacts.util.EinkUi;
+ import com.android.contactsbind.ObjectFactory;
+ 
+ import java.util.ArrayList;
+@@ -184,6 +185,9 @@ public class DrawerFragment extends Fragment implements AccountsListener {
+             Bundle savedInstanceState) {
+         final View contentView = inflater.inflate(R.layout.drawer_fragment, null);
+         mDrawerListView = (ListView) contentView.findViewById(R.id.list);
++        if (EinkUi.ENABLED) {
++            mDrawerListView.setBackgroundColor(EinkUi.paper(getResources()));
++        }
+         mDrawerAdapter = new DrawerAdapter(getActivity());
+         mDrawerAdapter.setSelectedContactsView(mCurrentContactsView);
+         loadGroupsAndFilters();
 diff --git a/src/com/android/contacts/editor/EditorUiUtils.java b/src/com/android/contacts/editor/EditorUiUtils.java
 index 3dac5bb..d2ddf3f 100644
 --- a/src/com/android/contacts/editor/EditorUiUtils.java
@@ -149,7 +248,7 @@ index 3dac5bb..d2ddf3f 100644
                      : materialPalette.mPrimaryColor);
          }
 diff --git a/src/com/android/contacts/lettertiles/LetterTileDrawable.java b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
-index fd299bf..d9b367f 100644
+index fd299bf..9faf2c5 100644
 --- a/src/com/android/contacts/lettertiles/LetterTileDrawable.java
 +++ b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
 @@ -21,9 +21,12 @@ import android.content.res.TypedArray;
@@ -173,56 +272,73 @@ index fd299bf..d9b367f 100644
  
  import com.google.common.base.Preconditions;
  
-@@ -75,6 +79,15 @@ public class LetterTileDrawable extends Drawable {
+@@ -75,6 +79,17 @@ public class LetterTileDrawable extends Drawable {
      private int mColor;
      private Character mLetter = null;
  
 +    /**
-+     * E-ink: every tile is ink with a paper letter or figure, whatever the contact (see
-+     * drawLetterTile). A rectangular tile is a header under white text (the contact card, the
-+     * editor), so it is black in dark mode too.
++     * E-ink: live resources so tiles follow dark-mode toggles, plus per-instance paint and cached
++     * filter so draw() neither allocates nor mutates shared static sPaint. A rectangular tile is a
++     * header under white text (the contact card, the editor), so it stays black in dark mode too.
 +     */
-+    private final int mEinkInk;
-+    private final int mEinkPaper;
++    private final Resources mResources;
 +    private final float mEinkRingWidth;
++    private final Paint mEinkPaint;
++    private PorterDuffColorFilter mEinkFilter;
++    private int mEinkFilterColor;
 +
      public LetterTileDrawable(final Resources res) {
          if (sColors == null) {
              sColors = res.obtainTypedArray(R.array.letter_tile_colors);
-@@ -96,6 +109,9 @@ public class LetterTileDrawable extends Drawable {
+@@ -96,6 +111,17 @@ public class LetterTileDrawable extends Drawable {
          mPaint.setFilterBitmap(true);
          mPaint.setDither(true);
          mColor = sDefaultColor;
-+        mEinkInk = EinkUi.ink(res);
-+        mEinkPaper = EinkUi.paper(res);
++        mResources = res;
 +        mEinkRingWidth = EinkUi.dp(res, 1.5f);
++        if (EinkUi.ENABLED) {
++            mEinkPaint = new Paint();
++            mEinkPaint.setTextAlign(Align.CENTER);
++            mEinkPaint.setAntiAlias(true);
++            mEinkPaint.setFilterBitmap(true);
++            mEinkPaint.setDither(true);
++        } else {
++            mEinkPaint = null;
++        }
      }
  
      @Override
-@@ -130,14 +146,36 @@ public class LetterTileDrawable extends Drawable {
+@@ -128,6 +154,20 @@ public class LetterTileDrawable extends Drawable {
+         // Source rectangle remains the entire bounds of the source bitmap.
+         sRect.set(0, 0, width, height);
  
-         sPaint.setTextAlign(Align.CENTER);
-         sPaint.setAntiAlias(true);
 +        if (EinkUi.ENABLED) {
-+            // E-ink: the white figure at 54% is a grey dither; solid in the letter's colour.
-+            sPaint.setAlpha(0xFF);
-+            sPaint.setColorFilter(
-+                    new PorterDuffColorFilter(einkFontColor(), PorterDuff.Mode.SRC_IN));
-+            canvas.drawBitmap(bitmap, sRect, destRect, sPaint);
-+            sPaint.setColorFilter(null);
++            // E-ink: the white figure at 54% is a grey dither; draw at the drawable's own alpha
++            // in the letter's colour using a cached filter and per-instance paint.
++            final int fontColor = einkFontColor();
++            if (mEinkFilter == null || mEinkFilterColor != fontColor) {
++                mEinkFilter = new PorterDuffColorFilter(fontColor, PorterDuff.Mode.SRC_IN);
++                mEinkFilterColor = fontColor;
++            }
++            mEinkPaint.setAlpha(mPaint.getAlpha());
++            mEinkPaint.setColorFilter(mEinkFilter);
++            canvas.drawBitmap(bitmap, sRect, destRect, mEinkPaint);
++            mEinkPaint.setColorFilter(null);
 +            return;
 +        }
+         sPaint.setTextAlign(Align.CENTER);
+         sPaint.setAntiAlias(true);
          sPaint.setAlpha(ALPHA);
- 
+@@ -135,18 +175,43 @@ public class LetterTileDrawable extends Drawable {
          canvas.drawBitmap(bitmap, sRect, destRect, sPaint);
      }
  
 +    private int einkTileColor() {
-+        return mIsCircle ? mEinkInk : Color.BLACK;
++        return mIsCircle ? EinkUi.ink(mResources) : Color.BLACK;
 +    }
 +
 +    private int einkFontColor() {
-+        return mIsCircle ? mEinkPaper : Color.WHITE;
++        return mIsCircle ? EinkUi.paper(mResources) : Color.WHITE;
 +    }
 +
      private void drawLetterTile(final Canvas canvas) {
@@ -231,39 +347,61 @@ index fd299bf..d9b367f 100644
 +        // is ink with a paper letter instead; a circle also gets a paper ring, which is lost on a
 +        // paper background and outlines the tile on an ink one.
 +        final boolean eink = EinkUi.ENABLED;
++        final Paint drawPaint = eink ? mEinkPaint : sPaint;
++        final int alpha = mPaint.getAlpha();
          // Draw background color.
 -        sPaint.setColor(mColor);
-+        sPaint.setColor(eink ? einkTileColor() : mColor);
++        drawPaint.setStyle(Paint.Style.FILL);
++        drawPaint.setColor(eink ? einkTileColor() : mColor);
  
-         sPaint.setAlpha(mPaint.getAlpha());
+-        sPaint.setAlpha(mPaint.getAlpha());
++        drawPaint.setAlpha(alpha);
          final Rect bounds = getBounds();
-@@ -145,6 +183,15 @@ public class LetterTileDrawable extends Drawable {
+         final int minDimension = Math.min(bounds.width(), bounds.height());
  
          if (mIsCircle) {
-             canvas.drawCircle(bounds.centerX(), bounds.centerY(), minDimension / 2, sPaint);
+-            canvas.drawCircle(bounds.centerX(), bounds.centerY(), minDimension / 2, sPaint);
++            canvas.drawCircle(bounds.centerX(), bounds.centerY(), minDimension / 2, drawPaint);
 +            if (eink) {
-+                sPaint.setStyle(Paint.Style.STROKE);
-+                sPaint.setStrokeWidth(mEinkRingWidth);
-+                sPaint.setColor(einkFontColor());
-+                sPaint.setAlpha(mPaint.getAlpha());
++                drawPaint.setStyle(Paint.Style.STROKE);
++                drawPaint.setStrokeWidth(mEinkRingWidth);
++                drawPaint.setColor(einkFontColor());
++                drawPaint.setAlpha(alpha);
 +                canvas.drawCircle(bounds.centerX(), bounds.centerY(),
-+                        (minDimension - mEinkRingWidth) / 2, sPaint);
-+                sPaint.setStyle(Paint.Style.FILL);
++                        (minDimension - mEinkRingWidth) / 2, drawPaint);
++                drawPaint.setStyle(Paint.Style.FILL);
 +            }
          } else {
-             canvas.drawRect(bounds, sPaint);
+-            canvas.drawRect(bounds, sPaint);
++            canvas.drawRect(bounds, drawPaint);
          }
-@@ -159,7 +206,7 @@ public class LetterTileDrawable extends Drawable {
-             sPaint.setTextSize(mScale * sLetterToTileRatio * minDimension);
-             sPaint.getTextBounds(sFirstChar, 0, 1, sRect);
-             sPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+ 
+         // Draw letter/digit only if the first character is an english letter or there's a override
+@@ -156,16 +221,17 @@ public class LetterTileDrawable extends Drawable {
+             sFirstChar[0] = mLetter;
+ 
+             // Scale text by canvas bounds and user selected scaling factor
+-            sPaint.setTextSize(mScale * sLetterToTileRatio * minDimension);
+-            sPaint.getTextBounds(sFirstChar, 0, 1, sRect);
+-            sPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
 -            sPaint.setColor(sTileFontColor);
-+            sPaint.setColor(eink ? einkFontColor() : sTileFontColor);
++            drawPaint.setTextSize(mScale * sLetterToTileRatio * minDimension);
++            drawPaint.getTextBounds(sFirstChar, 0, 1, sRect);
++            drawPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
++            drawPaint.setColor(eink ? einkFontColor() : sTileFontColor);
++            drawPaint.setAlpha(alpha);
  
              // Draw the letter in the canvas, vertically shifted up or down by the user-defined
              // offset
+             canvas.drawText(sFirstChar, 0, 1, bounds.centerX(),
+                     bounds.centerY() + mOffset * bounds.height() - sRect.exactCenterY(),
+-                    sPaint);
++                    drawPaint);
+         } else {
+             // Draw the default image if there is no letter/digit to be drawn
+             final Bitmap bitmap = getBitmapForContactType(mContactType);
 diff --git a/src/com/android/contacts/quickcontact/QuickContactActivity.java b/src/com/android/contacts/quickcontact/QuickContactActivity.java
-index eeaf115..e7a8389 100644
+index eeaf115..f74c421 100644
 --- a/src/com/android/contacts/quickcontact/QuickContactActivity.java
 +++ b/src/com/android/contacts/quickcontact/QuickContactActivity.java
 @@ -158,6 +158,7 @@ import com.android.contacts.quickcontact.ExpandingEntryCardView.EntryTag;
@@ -285,29 +423,28 @@ index eeaf115..e7a8389 100644
          mWindowScrim.setAlpha(0);
          getWindow().setBackgroundDrawable(mWindowScrim);
  
-@@ -2316,6 +2319,16 @@ public class QuickContactActivity extends ContactsActivity {
+@@ -2315,6 +2318,15 @@ public class QuickContactActivity extends ContactsActivity {
+         mStatusBarColor = palette.mSecondaryColor;
          updateStatusBarColor();
  
-         mColorFilter = new PorterDuffColorFilter(mColorFilterColor, PorterDuff.Mode.SRC_ATOP);
 +        if (EinkUi.ENABLED) {
 +            // E-ink: the header is black under white text (MaterialColorMapUtils), but the cards'
 +            // titles and icons sit on the cards: ink (EinkUi).
 +            final int ink = EinkUi.ink(getResources());
-+            final PorterDuffColorFilter inkFilter =
-+                    new PorterDuffColorFilter(ink, PorterDuff.Mode.SRC_ATOP);
-+            mContactCard.setColorAndFilter(ink, inkFilter);
-+            mAboutCard.setColorAndFilter(ink, inkFilter);
++            mColorFilter = new PorterDuffColorFilter(ink, PorterDuff.Mode.SRC_ATOP);
++            mContactCard.setColorAndFilter(ink, mColorFilter);
++            mAboutCard.setColorAndFilter(ink, mColorFilter);
 +            return;
 +        }
+         mColorFilter = new PorterDuffColorFilter(mColorFilterColor, PorterDuff.Mode.SRC_ATOP);
          mContactCard.setColorAndFilter(mColorFilterColor, mColorFilter);
          mAboutCard.setColorAndFilter(mColorFilterColor, mColorFilter);
-     }
 diff --git a/src/com/android/contacts/util/EinkUi.java b/src/com/android/contacts/util/EinkUi.java
 new file mode 100644
-index 0000000..014b4ff
+index 0000000..ca3e0d1
 --- /dev/null
 +++ b/src/com/android/contacts/util/EinkUi.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,100 @@
 +/*
 + * SPDX-FileCopyrightText: The LineageOS Project
 + * SPDX-License-Identifier: Apache-2.0
@@ -399,6 +536,9 @@ index 0000000..014b4ff
 +        int inset = dp(res, 4);
 +        LayerDrawable inset4 = new LayerDrawable(new Drawable[] {ring});
 +        inset4.setLayerInset(0, inset, inset, inset, inset);
++        // Clear LayerDrawable's computed padding so View.setBackground() preserves DrawerItemStyle's
++        // 16dp/32dp XML padding instead of overwriting it with the 4dp ring inset.
++        inset4.setPadding(0, 0, 0, 0);
 +        StateListDrawable states = new StateListDrawable();
 +        states.addState(new int[] {android.R.attr.state_activated}, inset4);
 +        states.addState(new int[0], new ColorDrawable(Color.TRANSPARENT));

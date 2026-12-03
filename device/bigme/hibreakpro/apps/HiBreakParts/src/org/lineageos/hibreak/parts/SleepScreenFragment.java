@@ -12,6 +12,8 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -20,9 +22,13 @@ import android.widget.Toast;
 import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
+import androidx.preference.SwitchPreferenceCompat;
 
+import java.net.HttpURLConnection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Settings > Display > E-ink & front light > Sleep screen: weather and next event. */
 public class SleepScreenFragment extends PreferenceFragmentCompat {
@@ -31,6 +37,8 @@ public class SleepScreenFragment extends PreferenceFragmentCompat {
     private AlertDialog mDialog;
     private boolean mSearching;
     private final AtomicInteger mSearchSeq = new AtomicInteger();
+    private AtomicBoolean mSearchCancelled;
+    private AtomicReference<HttpURLConnection> mSearchConn;
 
     @Override
     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
@@ -38,6 +46,18 @@ public class SleepScreenFragment extends PreferenceFragmentCompat {
         SystemSettingsStore store = new SystemSettingsStore(requireContext());
         getPreferenceManager().setPreferenceDataStore(store);
         setPreferencesFromResource(R.xml.sleep_screen, rootKey);
+
+        SwitchPreferenceCompat weather = findPreference("sleep_weather");
+        if (weather != null) {
+            weather.setOnPreferenceChangeListener((p, value) -> {
+                if (Boolean.TRUE.equals(value)
+                        && Weather.City.decode(Settings.System.getString(
+                                cr, Keys.SLEEP_WEATHER_CITY)) == null) {
+                    askForCity();
+                }
+                return true;
+            });
+        }
 
         ListPreference unit = findPreference("sleep_weather_unit");
         if (unit != null) {
@@ -72,12 +92,33 @@ public class SleepScreenFragment extends PreferenceFragmentCompat {
     @Override
     public void onDestroyView() {
         mSearchSeq.incrementAndGet();
+        cancelSearch();
         mSearching = false;
         if (mDialog != null) {
             mDialog.dismiss();
             mDialog = null;
         }
         super.onDestroyView();
+    }
+
+    private void cancelSearch() {
+        AtomicBoolean cancelled = mSearchCancelled;
+        AtomicReference<HttpURLConnection> connRef = mSearchConn;
+        mSearchCancelled = null;
+        mSearchConn = null;
+        if (cancelled != null) cancelled.set(true);
+        if (connRef != null) {
+            HttpURLConnection c = connRef.getAndSet(null);
+            if (c != null) {
+                new Thread(() -> {
+                    try {
+                        c.disconnect();
+                    } catch (RuntimeException ignored) {
+                        // Best-effort socket abort off the main thread.
+                    }
+                }, "HiBreakCitySearchCancel").start();
+            }
+        }
     }
 
     private void updateCitySummary() {
@@ -126,22 +167,31 @@ public class SleepScreenFragment extends PreferenceFragmentCompat {
         });
         if (mDialog != null) mDialog.dismiss();
         mDialog = dialog;
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
         dialog.show();
         input.requestFocus();
     }
 
     private void search(String query) {
         if (query.isEmpty()) return;
+        cancelSearch();
         final int seq = mSearchSeq.incrementAndGet();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicReference<HttpURLConnection> connRef = new AtomicReference<>();
+        mSearchCancelled = cancelled;
+        mSearchConn = connRef;
         final Context app = requireContext().getApplicationContext();
         mSearching = true;
         mCity.setSummary(R.string.sleep_weather_searching);
         new Thread(() -> {
             List<Weather.City> found = null;
             try {
-                found = Weather.search(query);
+                found = Weather.search(query, cancelled, connRef);
             } catch (Exception e) {
-                Log.w(TAG, "city search failed: " + e);
+                if (!cancelled.get()) Log.w(TAG, "city search failed: " + e);
             }
             final List<Weather.City> result = found;
             Activity activity = getActivity();

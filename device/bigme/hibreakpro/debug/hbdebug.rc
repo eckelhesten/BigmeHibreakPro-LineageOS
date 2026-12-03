@@ -5,6 +5,6 @@ service hbdebug /system_ext/bin/hbdebug.sh
     oneshot
     disabled
 
-# /metadata is mounted in first stage; start early so the boot itself is logged.
-on post-fs
+# /metadata is mounted in first stage; start on late-fs after logd is up so /dev/socket/logdr exists.
+on late-fs
     start hbdebug

@@ -1,4 +1,4 @@
-From 7779c62f1b7f2202c6c5639b39d63e6a49daff7c Mon Sep 17 00:00:00 2001
+From f664bc8a1d0ee7e136638ac23cc683b7fe36d05c Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Fri, 13 Nov 2026 22:29:22 +0000
 Subject: [PATCH] Launcher3: go to the page at once when animations are off
@@ -12,11 +12,11 @@ page still follows the finger.
 
 Change-Id: I83f06bcb22a226f6c26527f0e6530671b0dc3203
 ---
- src/com/android/launcher3/PagedView.java | 8 ++++++++
- 1 file changed, 8 insertions(+)
+ src/com/android/launcher3/PagedView.java | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
 
 diff --git a/src/com/android/launcher3/PagedView.java b/src/com/android/launcher3/PagedView.java
-index ca8ed95..f660de8 100644
+index ca8ed95..92b8bb0 100644
 --- a/src/com/android/launcher3/PagedView.java
 +++ b/src/com/android/launcher3/PagedView.java
 @@ -26,6 +26,7 @@ import static com.android.launcher3.touch.PagedOrientationHandler.VIEW_SCROLL_BY
@@ -27,10 +27,11 @@ index ca8ed95..f660de8 100644
  import android.annotation.SuppressLint;
  import android.content.Context;
  import android.content.res.Configuration;
-@@ -1777,6 +1778,13 @@ public abstract class PagedView<T extends View & PageIndicator> extends ViewGrou
+@@ -1777,10 +1778,18 @@ public abstract class PagedView<T extends View & PageIndicator> extends ViewGrou
  
          mNextPage = whichPage;
  
+-        awakenScrollBars(duration);
 +        // With animations off (animator duration scale 0, the default on e-ink devices), go to
 +        // the page at once: a snap animation keeps drawing frames for up to a second after the
 +        // finger lifts, and an e-ink panel shows them as a slow series of refreshes.
@@ -38,9 +39,15 @@ index ca8ed95..f660de8 100644
 +            immediate = true;
 +        }
 +
-         awakenScrollBars(duration);
          if (immediate) {
              duration = 0;
+-        } else if (duration == 0) {
++        }
++        awakenScrollBars(duration);
++        if (!immediate && duration == 0) {
+             duration = Math.abs(delta);
+         }
+ 
 -- 
-2.43.0
+2.50.1 (Apple Git-155)
 

@@ -20,16 +20,20 @@
     <string name="config_mainBuiltInDisplayCutoutRectApproximation" translatable="false"></string>
 
     <!-- Auto brightness drives an e-ink front light, not a backlight. Android's curve is flat
-         here (backlight 22, the middle of the brightness slider), so in auto mode the slider is
-         the user's level, and HiBreakParts' FrontLightController scales it by the light sensor
-         (brighter in the dark, off in daylight). The bottom of the slider turns it off. -->
+         here (backlight 26 = 0.102 > 0.1 so BrightnessMappingStrategy stays on its log-gamma path
+         instead of the <= 0.1 linear fallback, ~54% slider default), so in auto mode the slider is
+         the user's level and HiBreakParts' FrontLightController scales it by the light sensor
+         (brighter in the dark, off in daylight). Keep the user's slider adjustment indefinitely
+         (never -1, which fires immediately) and allow a wide gamma range. -->
     <integer-array name="config_autoBrightnessLevels">
         <item>10</item>
     </integer-array>
     <integer-array name="config_autoBrightnessLcdBacklightValues">
-        <item>22</item>
-        <item>22</item>
+        <item>26</item>
+        <item>26</item>
     </integer-array>
+    <fraction name="config_autoBrightnessAdjustmentMaxGamma">600%</fraction>
+    <integer name="config_autoBrightnessShortTermModelTimeout">2147483647</integer>
 
     <!-- Sleep screen (always-on display): an e-ink panel keeps its image without power, so AOD
          costs one panel update per change (the minute, a notification). The lock screen

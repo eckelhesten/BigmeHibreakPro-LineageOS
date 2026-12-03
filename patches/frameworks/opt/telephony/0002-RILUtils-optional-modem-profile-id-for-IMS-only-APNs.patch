@@ -1,7 +1,7 @@
-From 4812e5fa0788ff82af29c6757c2ebaac227d59ef Mon Sep 17 00:00:00 2001
+From 9762ec0256833bf35ff8f166b01d03dca4151ee9 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Sat, 21 Nov 2026 22:00:07 +0100
-Subject: [PATCH 2/2] RILUtils: optional modem profile id for IMS-only APNs
+Subject: [PATCH] RILUtils: optional modem profile id for IMS-only APNs
 
 MediaTek modems are reported to bring up the IMS PDN (and, with
 ro.vendor.md_auto_setup_ims=1, attach it themselves) only for a
@@ -17,11 +17,11 @@ the modem as persistent with that id, in setDataProfile and
 setupDataCall, for the HIDL 1.4/1.5 and AIDL data profile conversions.
 Unset (the default), nothing changes.
 ---
- .../android/internal/telephony/RILUtils.java  | 37 +++++++++++++++++++
- 1 file changed, 37 insertions(+)
+ .../android/internal/telephony/RILUtils.java  | 46 +++++++++++++++++++
+ 1 file changed, 46 insertions(+)
 
 diff --git a/src/java/com/android/internal/telephony/RILUtils.java b/src/java/com/android/internal/telephony/RILUtils.java
-index 7179521..90c8528 100644
+index 7179521..956d952 100644
 --- a/src/java/com/android/internal/telephony/RILUtils.java
 +++ b/src/java/com/android/internal/telephony/RILUtils.java
 @@ -313,6 +313,7 @@ import android.net.InetAddresses;
@@ -32,66 +32,75 @@ index 7179521..90c8528 100644
  import android.service.carrier.CarrierIdentifier;
  import android.telephony.AccessNetworkConstants;
  import android.telephony.Annotation;
-@@ -898,6 +899,30 @@ public class RILUtils {
+@@ -898,6 +899,36 @@ public class RILUtils {
          return new SmsMessage(addr, env);
      }
  
-+    /**
-+     * Data profile id the modem expects for the IMS APN, or -1 to leave IMS profiles alone.
-+     * MediaTek modems are reported to bring up (and auto-attach) the IMS PDN only for a
-+     * modem-cognitive profile with the IMS profile id (DATA_PROFILE_IMS), while the APN database
-+     * leaves IMS APNs non-persistent with no profile id. Devices set ro.telephony.ims_apn_profile_id;
-+     * persist.debug.telephony.ims_apn_profile_id overrides it for testing (-1 turns it off).
-+     */
-+    private static int getImsProfileIdOverride() {
-+        return SystemProperties.getInt("persist.debug.telephony.ims_apn_profile_id",
-+                SystemProperties.getInt("ro.telephony.ims_apn_profile_id", -1));
-+    }
++    private static final int RO_IMS_PROFILE_ID =
++            SystemProperties.getInt("ro.telephony.ims_apn_profile_id", -1);
++    private static final int IMS_ALLOWED_APN_TYPES =
++            ApnSetting.TYPE_IMS | ApnSetting.TYPE_IA | ApnSetting.TYPE_EMERGENCY;
 +
 +    /**
-+     * Whether {@code dp} is an IMS-only APN without a modem profile of its own, which gets the
-+     * device's IMS profile id (see {@link #getImsProfileIdOverride()}).
++     * Data profile id the modem expects for an IMS APN (including combined ims,ia / ims,emergency
++     * APNs) without a modem profile of its own, or -1 to leave the profile alone.
++     * MediaTek modems bring up (and auto-attach) the IMS PDN only for a modem-cognitive profile
++     * with the IMS profile id (DATA_PROFILE_IMS), while the APN database leaves IMS APNs
++     * non-persistent with no profile id (0 or ID_INVALID). Devices set
++     * ro.telephony.ims_apn_profile_id; persist.debug.telephony.ims_apn_profile_id overrides it
++     * for testing (-1 turns it off).
 +     */
-+    private static boolean useImsProfileOverride(DataProfile dp) {
-+        if (getImsProfileIdOverride() < 0 || dp.isPersistent() || dp.getProfileId() != 0) {
-+            return false;
++    private static int getImsProfileIdOverride(DataProfile dp) {
++        if (dp.isPersistent() || dp.getProfileId() > 0) {
++            return -1;
 +        }
 +        ApnSetting apn = dp.getApnSetting();
-+        return apn != null && apn.getApnTypeBitmask() == ApnSetting.TYPE_IMS;
++        if (apn == null) {
++            return -1;
++        }
++        int types = apn.getApnTypeBitmask();
++        if ((types & ApnSetting.TYPE_IMS) == 0 || (types & ~IMS_ALLOWED_APN_TYPES) != 0) {
++            return -1;
++        }
++        return SystemProperties.getInt("persist.debug.telephony.ims_apn_profile_id",
++                RO_IMS_PROFILE_ID);
 +    }
 +
      /**
       * Convert to DataProfileInfo defined in radio/1.4/types.hal
       * @param dp Data profile
-@@ -932,6 +957,10 @@ public class RILUtils {
+@@ -932,6 +963,11 @@ public class RILUtils {
          // profile id is only meaningful when it's persistent on the modem.
          dpi.profileId = (dpi.persistent) ? dp.getProfileId()
                  : android.hardware.radio.V1_0.DataProfileId.INVALID;
-+        if (useImsProfileOverride(dp)) {
++        int imsProfileId = getImsProfileIdOverride(dp);
++        if (imsProfileId >= 0) {
 +            dpi.persistent = true;
-+            dpi.profileId = getImsProfileIdOverride();
++            dpi.profileId = imsProfileId;
 +        }
  
          return dpi;
      }
-@@ -971,6 +1000,10 @@ public class RILUtils {
+@@ -971,6 +1007,11 @@ public class RILUtils {
          // profile id is only meaningful when it's persistent on the modem.
          dpi.profileId = (dpi.persistent) ? dp.getProfileId()
                  : android.hardware.radio.V1_0.DataProfileId.INVALID;
-+        if (useImsProfileOverride(dp)) {
++        int imsProfileId = getImsProfileIdOverride(dp);
++        if (imsProfileId >= 0) {
 +            dpi.persistent = true;
-+            dpi.profileId = getImsProfileIdOverride();
++            dpi.profileId = imsProfileId;
 +        }
  
          return dpi;
      }
-@@ -1018,6 +1051,10 @@ public class RILUtils {
+@@ -1018,6 +1059,11 @@ public class RILUtils {
          // profile id is only meaningful when it's persistent on the modem.
          dpi.profileId = (dpi.persistent) ? dp.getProfileId()
                  : android.hardware.radio.data.DataProfileInfo.ID_INVALID;
-+        if (useImsProfileOverride(dp)) {
++        int imsProfileId = getImsProfileIdOverride(dp);
++        if (imsProfileId >= 0) {
 +            dpi.persistent = true;
-+            dpi.profileId = getImsProfileIdOverride();
++            dpi.profileId = imsProfileId;
 +        }
  
          return dpi;

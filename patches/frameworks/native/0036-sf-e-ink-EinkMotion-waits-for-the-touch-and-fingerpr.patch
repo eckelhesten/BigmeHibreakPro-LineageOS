@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:04:01 +0100
+Subject: [PATCH 36/37] sf: e-ink: EinkMotion waits for the touch and
+ fingerprint signals, no polling
+
+A finger lifted from the still screen and the fingerprint sensor's answer
+write a property but no composite, so the thread looked for them every
+100 ms and 40 ms: the settle into the user's mode came up to 100 ms after
+the lift, a rejected finger released the wake hold up to 40 ms late. It
+also waited for a held page turn's measurement in 5 ms steps, although
+onComposed wakes it.
+
+- Two watcher threads (signalWatcherLoop) wait on vendor.xrz.hibreak_touch
+  and vendor.xrz.hibreak_finger with __system_property_wait and wake the
+  thread, as sleepWatcherLoop already did for hibreak_sleep. The touch hold
+  waits for the lift or its end; the wake hold for the sensor's answer, or
+  until the acquire no longer counts (finger_window_ms) or finger_max_ms.
+- Helpers for what was written out several times: ownsMode() (the mode
+  property still holds our write, 7 places), enterFast() (3 places),
+  releasePanel() (the end of a hold and its repaint, 4 places).
+- Comments: the sleep mode is HD (0xb1), not Normal.
+
+Checked on the Mac with stand-ins for the property area (real threads,
+property waits): a lift settles at +0 ms (was +93 ms), a rejected finger
+releases at +232 ms (was +241), an unanswered one at the 600 ms window
+(was 640). Reading page turns, re-posts, footers, menus, a swipe and an
+unlock write exactly the same properties as before.
+---
+ .../DisplayHardware/EinkMotion.cpp            | 158 ++++++++++--------
+ .../DisplayHardware/EinkMotion.h              |  21 ++-
+ 2 files changed, 102 insertions(+), 77 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index b21816c..bf1c4dc 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -67,6 +67,17 @@ uint32_t readUint(const prop_info* pi, uint32_t fallback) {
+     return value;
+ }
+ 
++// The property's prop_info once it exists: init.hibreakpro.eink.rc creates the signals at boot,
++// otherwise they appear with their first write.
++const prop_info* findWhenThere(const char* name) {
++    const prop_info* pi = __system_property_find(name);
++    while (pi == nullptr) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(500));
++        pi = __system_property_find(name);
++    }
++    return pi;
++}
++
+ } // namespace
+ 
+ EinkMotion::EinkMotion()
+@@ -100,6 +111,8 @@ void EinkMotion::setRepaint(std::function<void()> repaint) {
+         }
+         std::thread([this] { threadLoop(); }).detach();       // lives as long as SurfaceFlinger
+         std::thread([this] { sleepWatcherLoop(); }).detach(); // early wake on hibreak_sleep -> 0
++        std::thread([this] { signalWatcherLoop(kTouchProperty); }).detach();  // a finger lifted
++        std::thread([this] { signalWatcherLoop(kFingerProperty); }).detach(); // the sensor answered
+     }
+ }
+ 
+@@ -207,6 +220,29 @@ void EinkMotion::writeMode(uint32_t mode) {
+     mWrittenSerial = modeSerial();
+ }
+ 
++bool EinkMotion::ownsMode(uint32_t written, uint32_t serial) {
++    return readMode() == written && modeSerial() == serial;
++}
++
++void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
++    mBase = base;
++    mWritten = mConfig.fastMode;
++    writeMode(mWritten);
++    mFast = true;
++    mMotionEnd = now;
++    mTouchHoldSince = 0;
++}
++
++void EinkMotion::releasePanel(std::unique_lock<std::mutex>& lock, bool repaint) {
++    base::SetProperty(kDisableCommitProperty, "0");
++    mLastFrame = 0; // the repaint must not count as motion
++    if (!repaint) return;
++    const auto doRepaint = mRepaint;
++    lock.unlock();
++    if (doRepaint) doRepaint();
++    lock.lock();
++}
++
+ void EinkMotion::armSettleForce(uint32_t mode, nsecs_t now) {
+     base::SetProperty(kForceModeProperty, std::to_string(mode));
+     mSettleSerial = forceSerial();
+@@ -248,7 +284,7 @@ void EinkMotion::startBars(uint32_t base) {
+ 
+ void EinkMotion::endBars() {
+     // Put the page mode back, unless someone else changed the mode meanwhile.
+-    if (mBarsActive && readMode() == mConfig.barsMode && modeSerial() == mWrittenSerial) {
++    if (mBarsActive && ownsMode(mConfig.barsMode, mWrittenSerial)) {
+         writeMode(mBarsBase);
+     }
+     mBarsActive = false;
+@@ -256,7 +292,7 @@ void EinkMotion::endBars() {
+ 
+ bool EinkMotion::takeBarsBase(uint32_t* base) {
+     // The page mode the reader's menu stands in for, if the property still holds our barsMode.
+-    if (!mBarsActive || readMode() != mConfig.barsMode || modeSerial() != mWrittenSerial) {
++    if (!mBarsActive || !ownsMode(mConfig.barsMode, mWrittenSerial)) {
+         return false;
+     }
+     *base = mBarsBase;
+@@ -314,7 +350,7 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     const uint32_t current = base != 0 ? base : actual;
+     if (asleep) {
+         // The mode to come back to: the user's, not a fast mode of ours that is still set.
+-        const bool ours = mFast && actual == mWritten && modeSerial() == mWrittenSerial;
++        const bool ours = mFast && ownsMode(mWritten, mWrittenSerial);
+         mSleepBase = ours ? mBase : current;
+         if (ours && mConfig.sleepMode == 0) writeMode(mBase);
+         mFast = false;
+@@ -334,7 +370,7 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+         }
+     } else if (mSleepModeSet) {
+         // Unless someone else changed the mode meanwhile.
+-        if (actual == mSleepWritten && modeSerial() == mSleepWrittenSerial) writeMode(mSleepBase);
++        if (ownsMode(mSleepWritten, mSleepWrittenSerial)) writeMode(mSleepBase);
+         mSleepModeSet = false;
+     }
+     if (!asleep && mForceArmed && mConfig.wakeMode == 0) {
+@@ -359,7 +395,7 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+     // A fast mode of ours (a finger on the lock screen, the PIN keys) ends here: the screen
+     // behind the keyguard is shown in one update, not FAST and then a settle.
+     if (mFast) {
+-        if (readMode() == mWritten && modeSerial() == mWrittenSerial) writeMode(mBase);
++        if (ownsMode(mWritten, mWrittenSerial)) writeMode(mBase);
+         mFast = false;
+     }
+     const bool extended = mFrozen;
+@@ -377,23 +413,22 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+     mCondition.notify_one();
+ }
+ 
+-bool EinkMotion::fingerReading() {
++nsecs_t EinkMotion::fingerReadingUntil() {
+     // Read here, not from mConfig: the thread waits without composites coming in.
+     const uint64_t at = einkPropUint<uint64_t>(hotInfo(kHotFinger, kFingerProperty), 0);
+     // The time after the read: an acquire written while the thread was writing a property (an
+     // IPC of a few ms) is newer than the thread's own `now`, and would not count.
+     const uint64_t nowMs = static_cast<uint64_t>(ns2ms(systemTime()));
+-    return at != 0 && at <= nowMs && nowMs - at < static_cast<uint64_t>(ns2ms(mConfig.fingerWindow));
++    const uint64_t windowMs = static_cast<uint64_t>(ns2ms(mConfig.fingerWindow));
++    if (at == 0 || at > nowMs || nowMs - at >= windowMs) return 0;
++    // Both uptime (CLOCK_MONOTONIC): SystemClock.uptimeMillis() and systemTime().
++    return ms2ns(static_cast<nsecs_t>(at + windowMs));
+ }
+ 
+ void EinkMotion::sleepWatcherLoop() {
+     // Start wake holds right when system_server clears vendor.xrz.hibreak_sleep (~140 ms before
+     // the first post-setPowerMode(ON) composite) while preserving all wakeMin/wakeMax/SFPS guards.
+-    const prop_info* pi = nullptr;
+-    while (!pi) {
+-        pi = __system_property_find(kSleepProperty);
+-        if (!pi) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+-    }
++    const prop_info* pi = findWhenThere(kSleepProperty);
+     uint32_t serial = __system_property_serial(pi);
+     while (true) {
+         uint32_t newSerial = serial;
+@@ -412,10 +447,22 @@ void EinkMotion::sleepWatcherLoop() {
+     }
+ }
+ 
++void EinkMotion::signalWatcherLoop(const char* name) {
++    const prop_info* pi = findWhenThere(name);
++    uint32_t serial = __system_property_serial(pi);
++    while (true) {
++        uint32_t newSerial = serial;
++        __system_property_wait(pi, serial, &newSerial, nullptr);
++        serial = newSerial;
++        std::lock_guard lock(mMutex);
++        mCondition.notify_one();
++    }
++}
++
+ void EinkMotion::applySleepMode() {
+-    // Asleep: the sleep screen's own mode (Normal: one-bit, only the changed pixels move), not
+-    // the mode the user chose for apps. With "Clear" (GC16) every minute update was a full
+-    // flashing refresh. A mode written by someone else meanwhile (the e-ink settings app) is the
++    // Asleep: the sleep screen's own mode (debug.sf.eink_sleep.mode, HD: no flash, and none of
++    // the composer's delayed cleans), not the mode the user chose for apps. With "Clear" (GC16)
++    // every minute update was a full flashing refresh. A mode written by someone else meanwhile (the e-ink settings app) is the
+     // one to put back when waking up.
+     if (mConfig.sleepMode == 0) return;
+     const uint32_t current = readMode();
+@@ -472,7 +519,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+             base::SetProperty(kForceModeProperty, "-1");
+             mForceArmed = false;
+         }
+-        if (mSleepModeSet && readMode() == mSleepWritten && modeSerial() == mSleepWrittenSerial) {
++        if (mSleepModeSet && ownsMode(mSleepWritten, mSleepWrittenSerial)) {
+             writeMode(mSleepBase);
+         }
+         mSleepModeSet = false;
+@@ -633,14 +680,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         beginTurnHold(current, now);
+         return;
+     }
+-    if (wantFast && !mFast && !isFast(current)) {
+-        mBase = current;
+-        mWritten = mConfig.fastMode;
+-        writeMode(mWritten);
+-        mFast = true;
+-        mMotionEnd = now;
+-        mTouchHoldSince = 0;
+-    }
++    if (wantFast && !mFast && !isFast(current)) enterFast(current, now);
+     // The thread ends the fast mode once the frames stop.
+     if (mFast) mCondition.notify_one();
+ }
+@@ -669,14 +709,9 @@ void EinkMotion::threadLoop() {
+                     mStreak = 0;
+                     mLastMotionFrame = 0;
+                     mTurnReleased = now;
+-                    base::SetProperty(kDisableCommitProperty, "0");
+                     ALOGI("page turn held %d ms: mode changed to 0x%x, released immediately",
+                           static_cast<int>(ns2ms(now - mFreezeStart)), mTurnBase);
+-                    mLastFrame = 0;
+-                    const auto repaint = mRepaint;
+-                    lock.unlock();
+-                    if (repaint) repaint();
+-                    lock.lock();
++                    releasePanel(lock, /*repaint=*/true);
+                     continue;
+                 }
+             }
+@@ -690,14 +725,9 @@ void EinkMotion::threadLoop() {
+                 mStreak = 0;
+                 mLastMotionFrame = 0;
+                 mTurnReleased = now;
+-                base::SetProperty(kDisableCommitProperty, "0");
+                 ALOGI("page turn held %d ms: status bar, shown fast",
+                       static_cast<int>(ns2ms(now - mFreezeStart)));
+-                mLastFrame = 0; // the repaint must not count as motion
+-                const auto repaint = mRepaint;
+-                lock.unlock();
+-                if (repaint) repaint();
+-                lock.lock();
++                releasePanel(lock, /*repaint=*/true);
+                 continue;
+             }
+             if (now < due) {
+@@ -710,8 +740,8 @@ void EinkMotion::threadLoop() {
+             if (!moving && mComposePending) {
+                 const nsecs_t until = due + ms2ns(100);
+                 if (now < until) {
+-                    mCondition.wait_for(lock, std::chrono::nanoseconds(
+-                                                      std::min(until - now, ms2ns(5))));
++                    // onComposed wakes us.
++                    mCondition.wait_for(lock, std::chrono::nanoseconds(until - now));
+                     continue;
+                 }
+                 mTurnChange = 1.f;
+@@ -724,12 +754,7 @@ void EinkMotion::threadLoop() {
+             if (toFast) {
+                 // Longer motion (an animated scroll, a finger): FAST from here, then the usual
+                 // settle into the page mode.
+-                mBase = mTurnBase;
+-                mWritten = mConfig.fastMode;
+-                writeMode(mWritten);
+-                mFast = true;
+-                mMotionEnd = now;
+-                mTouchHoldSince = 0;
++                enterFast(mTurnBase, now);
+                 armSettleForce(mConfig.fastMode, now);
+             }
+             // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the composer's
+@@ -762,18 +787,12 @@ void EinkMotion::threadLoop() {
+             }
+             if (asPage) mPageShown = true;
+             mTurnReleased = now;
+-            base::SetProperty(kDisableCommitProperty, "0");
+             ALOGI("page turn held %d ms: %s 0x%x (changed %.1f%%)",
+                   static_cast<int>(ns2ms(now - mFreezeStart)), what,
+                   moving || show == 0 ? mTurnBase : show, mTurnChange * 100.f);
+-            mLastFrame = 0; // the repaint must not count as motion
+             // Unchanged: the panel shows this picture already, and a repaint without new buffers
+-            // and without a one-shot would not reach it (it would only be composed, and counted
+-            // as an update by the kernel-dither mirror in Output).
+-            const auto repaint = toFast || show != 0 ? mRepaint : nullptr;
+-            lock.unlock();
+-            if (repaint) repaint();
+-            lock.lock();
++            // and without a one-shot would not reach it (it would only be composed).
++            releasePanel(lock, /*repaint=*/toFast || show != 0);
+             continue;
+         }
+         if (mFrozen) {
+@@ -810,12 +829,16 @@ void EinkMotion::threadLoop() {
+             // the unlock is likely to follow, so the lock screen waits for the sensor's answer,
+             // bounded by finger_max_ms. A match ends this hold with the unlock's own; no match
+             // (another finger, a knuckle) shows the lock screen once the sensor gives up.
+-            if (!mFreezeForSleep && !mFreezeForUnlock && mConfig.fingerMax > 0 &&
+-                fingerReading()) {
++            const nsecs_t readingUntil =
++                    !mFreezeForSleep && !mFreezeForUnlock && mConfig.fingerMax > 0
++                    ? fingerReadingUntil()
++                    : 0;
++            if (readingUntil != 0) {
+                 const nsecs_t until = mFreezeStart + mConfig.fingerMax;
+                 if (now < until) {
+-                    // Looked at again every 40 ms: the result writes no composite.
+-                    due = std::max(due, std::min(until, now + ms2ns(40)));
++                    // Until the sensor's answer (signalWatcherLoop wakes us: it writes no
++                    // composite), or until the acquire no longer counts (finger_window_ms).
++                    due = std::max(due, std::min(until, readingUntil));
+                     mFingerHeld = true;
+                 }
+             }
+@@ -838,14 +861,7 @@ void EinkMotion::threadLoop() {
+             // Waking up into a reader's page: FAST now (the one-shot above), then the usual settle
+             // shows the page in its page waveform, in 16 greys after whole-panel FAST.
+             const bool intoPage = wakeIntoPage();
+-            if (intoPage) {
+-                mBase = readMode();
+-                mWritten = mConfig.fastMode;
+-                writeMode(mWritten);
+-                mFast = true;
+-                mMotionEnd = now;
+-                mTouchHoldSince = 0;
+-            }
++            if (intoPage) enterFast(readMode(), now);
+             if (mFreezeForUnlock && !(mConfig.readingBars && mBarsVisible)) {
+                 uint32_t pageBase = 0;
+                 if (mBarsActive && takeBarsBase(&pageBase)) {
+@@ -865,7 +881,6 @@ void EinkMotion::threadLoop() {
+                 }
+             }
+             // The screen has settled: show it in one update.
+-            base::SetProperty(kDisableCommitProperty, "0");
+             ALOGI("%s: panel released after %d ms%s%s",
+                   mFreezeForSleep ? "asleep" : mFreezeForUnlock ? "unlocked" : "awake",
+                   static_cast<int>(ns2ms(now - mFreezeStart)),
+@@ -878,11 +893,7 @@ void EinkMotion::threadLoop() {
+             mArmedShow = 0;
+             mFingerHeld = false;
+             mStreak = 0;
+-            mLastFrame = 0; // the repaint must not count as motion
+-            const auto repaint = mRepaint;
+-            lock.unlock();
+-            if (repaint) repaint();
+-            lock.lock();
++            releasePanel(lock, /*repaint=*/true);
+             continue;
+         }
+         if (!mFast) {
+@@ -909,9 +920,10 @@ void EinkMotion::threadLoop() {
+         if (mConfig.touchEnabled && touchDownNow()) {
+             if (mTouchHoldSince == 0) mTouchHoldSince = now;
+             if (now - mTouchHoldSince < mConfig.touchHold) {
+-                // Looked at again every 100 ms (a lift writes no composite), and when it runs out.
++                // Until the lift (signalWatcherLoop wakes us: it writes no composite), or until
++                // the hold runs out.
+                 const nsecs_t left = mConfig.touchHold - (now - mTouchHoldSince);
+-                mCondition.wait_for(lock, std::chrono::nanoseconds(std::min(ms2ns(100), left)));
++                mCondition.wait_for(lock, std::chrono::nanoseconds(left));
+                 continue;
+             }
+             mTouchHoldExpired = true;
+@@ -924,7 +936,7 @@ void EinkMotion::threadLoop() {
+         // skips a composite without new buffers, so the repaint goes out with its one-shot in
+         // that mode (otherwise the panel keeps the last FAST frame until the composer's own idle
+         // refresh ~0.6 s later).
+-        const bool ours = readMode() == mWritten && modeSerial() == mWrittenSerial;
++        const bool ours = ownsMode(mWritten, mWrittenSerial);
+         if (ours) {
+             settleBars();
+             writeMode(mBase);
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 1f91383..657b2be 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -40,9 +40,9 @@ namespace android {
+ // composite on, the composer's panel updates are held back (vendor.xrz.disable_commit) until the
+ // frames stop, then the finished screen is shown in one update: going to sleep as one clean
+ // full refresh (GC16, no ghosts of the app left under the clock); the minute updates then go
+-// out in the Normal mode (one-bit, only the changed pixels move, no flash), whatever mode the
+-// user chose for apps. Waking up shows the unlocked screen in one
+-// normal update.
++// out in the sleep mode (debug.sf.eink_sleep.mode, HD by default: 16 greys, no flash, and none of
++// the composer's delayed cleans), whatever mode the user chose for apps. Waking up shows the
++// screen in one normal update (or, back into a reader's page, FAST and then the page).
+ //
+ // Unlocking: system_server writes vendor.xrz.hibreak_unlock when the keyguard goes away, and the
+ // panel is held the same way until the screen behind it (home, the app) has settled, so the lock
+@@ -162,6 +162,13 @@ private:
+     uint32_t touchSerial();
+     bool touchDownNow();
+     void writeMode(uint32_t mode);
++    // The mode property still holds `written`, and nobody wrote it since (its serial is `serial`).
++    bool ownsMode(uint32_t written, uint32_t serial);
++    // FAST from now on, `base` the mode to put back when the motion ends.
++    void enterFast(uint32_t base, nsecs_t now);
++    // The end of a hold: the composer may commit again (vendor.xrz.disable_commit 0), and with
++    // `repaint` one composite is asked for, outside the lock. That repaint is not motion.
++    void releasePanel(std::unique_lock<std::mutex>& lock, bool repaint);
+     void armSettleForce(uint32_t mode, nsecs_t now);
+     bool isFast(uint32_t mode) const;
+     static bool isPageMode(uint32_t mode);
+@@ -175,9 +182,15 @@ private:
+     void compositeLocked(bool imeVisible, float damage, bool barsVisible);
+     void threadLoop();
+     void sleepWatcherLoop();
++    // Wakes the thread whenever the property changes (vendor.xrz.hibreak_touch, _finger): a
++    // finger lifted from the still screen or the fingerprint sensor's answer write no composite,
++    // and the thread used to look for them every 100 ms and 40 ms.
++    void signalWatcherLoop(const char* name);
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
+     void beginUnlockHold(nsecs_t now);
+-    bool fingerReading();
++    // A finger is being read by the side sensor (an acquire within finger_window_ms): when that
++    // window ends, 0 = no finger.
++    nsecs_t fingerReadingUntil();
+     void applySleepMode();
+     void startBars(uint32_t base);
+     void endBars();
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 0ee3504094baa313e9330e97764b0dfba7a1ff42 Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Fri, 27 Nov 2026 02:00:00 +0100
 Subject: [PATCH] bionic: spawn: fall back when close_range() is missing (4.19
@@ -19,20 +19,55 @@ Tethering: "Error in setDnsForwarders").
 Restore the previous fallback: if close_range() fails, mark every fd
 from 3 up to RLIMIT_NOFILE's hard limit close-on-exec with fcntl().
 ---
- libc/bionic/spawn.cpp | 25 +++++++++++++++++++++++--
- 1 file changed, 23 insertions(+), 2 deletions(-)
+ libc/bionic/spawn.cpp | 73 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 71 insertions(+), 2 deletions(-)
 
 diff --git a/libc/bionic/spawn.cpp b/libc/bionic/spawn.cpp
-index f1b8eb0..d97057f 100644
+index f1b8eb0..579155e 100644
 --- a/libc/bionic/spawn.cpp
 +++ b/libc/bionic/spawn.cpp
-@@ -42,6 +42,28 @@
+@@ -30,8 +30,10 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <linux/close_range.h>
+ #include <signal.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/resource.h>
+@@ -42,6 +44,74 @@
  
  #include "private/ScopedSignalBlocker.h"
  
++namespace {
++
++struct linux_dirent64 {
++  uint64_t d_ino;
++  int64_t d_off;
++  unsigned short d_reclen;
++  unsigned char d_type;
++  char d_name[];
++};
++
++int parse_fd(const char* name) {
++  if (name[0] == '\0') return -1;
++  int fd = 0;
++  for (const char* p = name; *p != '\0'; ++p) {
++    if (*p < '0' || *p > '9') return -1;
++    int digit = *p - '0';
++    if (fd > (INT_MAX - digit) / 10) return -1;
++    fd = fd * 10 + digit;
++  }
++  return fd;
++}
++
++}  // namespace
++
 +static int set_cloexec(int i) {
 +  int v = fcntl(i, F_GETFD);
-+  if (v == -1) return -1;  // almost certainly: errno == EBADF
++  if (v == -1 || (v & FD_CLOEXEC) != 0) return 0;
 +  return fcntl(i, F_SETFD, v | FD_CLOEXEC);
 +}
 +
@@ -41,13 +76,35 @@ index f1b8eb0..d97057f 100644
 +  // requires 5.11+ or ACK 5.10-T kernel, otherwise returns ENOSYS or EINVAL
 +  if (!close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)) return 0;
 +
-+  // unfortunately getrlimit can lie:
-+  // - both soft and hard limits can be lowered to 0, with fds still open, so it can underestimate
-+  // - in practice it usually is some really large value (like 32K or more)
-+  //   even though only a handful of small fds are actually open (ie. < 500),
-+  //   this results in poor performance when trying to act on all possibly open fds
++  // Walk /proc/self/fd with raw vfork-safe syscalls (no heap allocation, no opendir) so we only
++  // touch actually open fds instead of stalling vfork on 32K..1M fcntl calls up to RLIMIT_NOFILE.
++  int dirfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++  if (dirfd != -1) {
++    alignas(8) char buf[512];  // bionic caps a stack frame at 2 KiB (-Wframe-larger-than)
++    for (;;) {
++      long n;
++      do {
++        n = syscall(SYS_getdents64, dirfd, buf, sizeof(buf));
++      } while (n == -1 && errno == EINTR);
++      if (n <= 0) break;
++      for (long pos = 0; pos < n;) {
++        const auto* d = reinterpret_cast<const linux_dirent64*>(buf + pos);
++        if (d->d_reclen == 0) break;
++        int fd = parse_fd(d->d_name);
++        if (fd >= 3 && fd != dirfd) set_cloexec(fd);
++        pos += d->d_reclen;
++      }
++    }
++    close(dirfd);
++    return 0;
++  }
++
++  // Fallback when /proc is unavailable; clamp rlim_max before narrowing to int so RLIM_INFINITY
++  // (~0UL) cannot truncate to -1 and skip the loop.
 +  struct rlimit m;
-+  int max = getrlimit(RLIMIT_NOFILE, &m) ? 1000000 : m.rlim_max;
++  rlim_t limit = (getrlimit(RLIMIT_NOFILE, &m) == 0 && m.rlim_max != RLIM_INFINITY)
++                     ? m.rlim_max : 1000000;
++  int max = limit > 1000000 ? 1000000 : static_cast<int>(limit);
 +  for (int i = 3; i < max; ++i) set_cloexec(i);
 +  return 0;
 +}
@@ -55,7 +112,7 @@ index f1b8eb0..d97057f 100644
  enum Action {
    kOpen,
    kClose,
-@@ -153,8 +175,7 @@ static void ApplyAttrs(short flags, const posix_spawnattr_t* attr) {
+@@ -153,8 +223,7 @@ static void ApplyAttrs(short flags, const posix_spawnattr_t* attr) {
    }
  
    if ((flags & POSIX_SPAWN_CLOEXEC_DEFAULT) != 0) {
@@ -65,3 +122,6 @@ index f1b8eb0..d97057f 100644
    }
  }
  
+-- 
+2.50.1 (Apple Git-155)
+

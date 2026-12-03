@@ -117,6 +117,8 @@ class SleepScreenInfo {
                 String action = intent.getAction();
                 if (Intent.ACTION_USER_UNLOCKED.equals(action)) {
                     registerCalendarObserver();
+                    WeatherJobService.schedule(mContext, false);
+                    refreshWeatherIfOld();
                 }
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     // Run immediately before the sleep screen draws and the CPU suspends, unless

@@ -42,7 +42,10 @@ final class AppList {
             CharSequence label = ri.activityInfo.applicationInfo != null
                     ? pm.getApplicationLabel(ri.activityInfo.applicationInfo)
                     : ri.loadLabel(pm);
-            apps.add(new App(pkg, label, ri.loadIcon(pm)));
+            Drawable icon = ri.activityInfo.applicationInfo != null
+                    ? pm.getApplicationIcon(ri.activityInfo.applicationInfo)
+                    : ri.loadIcon(pm);
+            apps.add(new App(pkg, label, icon));
         }
         Collator collator = Collator.getInstance();
         apps.sort((a, b) -> collator.compare(a.label.toString(), b.label.toString()));

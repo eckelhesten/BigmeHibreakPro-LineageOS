@@ -9,5 +9,31 @@ wfo                                       u:object_r:radio_service:s0
 GbaService                                u:object_r:radio_service:s0
 imtksms                                   u:object_r:radio_service:s0
 isubstub                                  u:object_r:radio_service:s0
+# MediaTek / AIDL IMS RIL services probed by stock ImsService on boot (matching stock
+# system_ext_service_contexts); labelling them prevents 24 radio -> default_android_service denials.
+vendor.mediatek.hardware.mtkradioex.data.IMtkRadioExData/slot1           u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.data.IMtkRadioExData/slot2           u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.ims.IMtkRadioExIms/slot1             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.ims.IMtkRadioExIms/slot2             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.messaging.IMtkRadioExMessaging/slot1 u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.messaging.IMtkRadioExMessaging/slot2 u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.modem.IMtkRadioExModem/slot1         u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.modem.IMtkRadioExModem/slot2         u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.network.IMtkRadioExNetwork/slot1     u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.network.IMtkRadioExNetwork/slot2     u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.rcs.IMtkRadioExRcs/slot1             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.rcs.IMtkRadioExRcs/slot2             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.sim.IMtkRadioExSim/slot1             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.sim.IMtkRadioExSim/slot2             u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.voice.IMtkRadioExVoice/slot1         u:object_r:hal_radio_service:s0
+vendor.mediatek.hardware.mtkradioex.voice.IMtkRadioExVoice/slot2         u:object_r:hal_radio_service:s0
+android.hardware.radio.modem.IRadioModem/imsSlot1                        u:object_r:hal_radio_service:s0
+android.hardware.radio.modem.IRadioModem/imsSlot2                        u:object_r:hal_radio_service:s0
+android.hardware.radio.network.IRadioNetwork/imsSlot1                    u:object_r:hal_radio_service:s0
+android.hardware.radio.network.IRadioNetwork/imsSlot2                    u:object_r:hal_radio_service:s0
+android.hardware.radio.sim.IRadioSim/imsSlot1                            u:object_r:hal_radio_service:s0
+android.hardware.radio.sim.IRadioSim/imsSlot2                            u:object_r:hal_radio_service:s0
+android.hardware.radio.voice.IRadioVoice/imsSlot1                        u:object_r:hal_radio_service:s0
+android.hardware.radio.voice.IRadioVoice/imsSlot2                        u:object_r:hal_radio_service:s0
 # IR transmitter in HiBreakParts (ir.te)
 hibreak_ir                                u:object_r:hibreak_ir_service:s0

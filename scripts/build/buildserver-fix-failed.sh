@@ -18,8 +18,8 @@ for pr in r.iter("project"):
         rem = pr.get("remote", drem); fetch = remotes[rem].rstrip("/")
         # Relative to the manifest's URL, github.com/LineageOS/android: ".." is github.com,
         # "." github.com/LineageOS.
-        if fetch.startswith(".."): fetch = "https://github.com"
-        elif fetch == "." or fetch.startswith("./"): fetch = "https://github.com/LineageOS"
+        if fetch.startswith(".."): fetch = "https://github.com" + fetch[2:]
+        elif fetch == "." or fetch.startswith("./"): fetch = "https://github.com/LineageOS" + fetch[1:]
         rev = pr.get("revision") or remrev.get(rem) or drev or ""
         print(rem, pr.get("name"), fetch + "/" + pr.get("name"), rev, sep="\t")
         break
@@ -35,6 +35,8 @@ PY
     refspec="+$rev:refs/remotes/$rem/$branch"
   elif [[ "$rev" == refs/* ]]; then
     refspec="+$rev:$rev"
+  elif git ls-remote --tags "$url" "refs/tags/$rev" 2>/dev/null | grep -q .; then
+    refspec="+refs/tags/$rev:refs/tags/$rev"
   else
     refspec="+refs/heads/$rev:refs/remotes/$rem/$rev"
   fi

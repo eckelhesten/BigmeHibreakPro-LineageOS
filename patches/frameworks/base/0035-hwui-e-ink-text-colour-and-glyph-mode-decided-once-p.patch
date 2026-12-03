@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 3 Dec 2026 20:08:28 +0100
+Subject: [PATCH] hwui: e-ink: text colour and glyph mode decided once per
+ call, no paint copy per run
+
+With debug.hwui.eink_glyphs=4 every font run of every text draw copied the
+whole Paint (SkPaint with its refcounted shader, filter and typeface, the
+font feature string, Minikin's locale list) only to change the colour and
+five font flags, and worked out the colour snap again per run.
+
+The snap and the glyph mode are the same for every run of a call (a run
+changes only the typeface and the fakery), so DrawTextFunctor decides them
+once in its constructor. Each run sets them on the run's own paint, draws,
+and puts the colour and the font flags back (EinkFontState), so the
+underline is still measured with the app's font as before and Minikin's
+per-run fakery is untouched. Same pixels; type-checked against Skia's
+headers.
+---
+ libs/hwui/hwui/DrawTextFunctor.h | 61 ++++++++++++++++++++++++--------
+ 1 file changed, 46 insertions(+), 15 deletions(-)
+
+diff --git a/libs/hwui/hwui/DrawTextFunctor.h b/libs/hwui/hwui/DrawTextFunctor.h
+index f2d5f239..ec22e7e5 100644
+--- a/libs/hwui/hwui/DrawTextFunctor.h
++++ b/libs/hwui/hwui/DrawTextFunctor.h
+@@ -160,6 +160,27 @@ static std::optional<SkColor4f> snapTextColorForEink(const Paint& paint) {
+     return snapped;
+ }
+ 
++// The font settings applyEinkGlyphs changes, to put them back.
++struct EinkFontState {
++    SkFont::Edging edging;
++    bool subpixel;
++    SkFontHinting hinting;
++    bool forceAutoHinting;
++    bool embolden;
++
++    static EinkFontState of(const SkFont& font) {
++        return {font.getEdging(), font.isSubpixel(), font.getHinting(), font.isForceAutoHinting(),
++                font.isEmbolden()};
++    }
++    void restore(SkFont* font) const {
++        font->setEdging(edging);
++        font->setSubpixel(subpixel);
++        font->setHinting(hinting);
++        font->setForceAutoHinting(forceAutoHinting);
++        font->setEmbolden(embolden);
++    }
++};
++
+ // E-ink glyphs (Properties::getEinkGlyphs()): rasterised straight to black and white instead of
+ // anti-aliased and thresholded later (which leaves stems 2 or 3 px wide at random, blotchy).
+ // With the autohinter every stem and bar lands on whole pixels, so equal strokes stay equal;
+@@ -187,7 +208,7 @@ public:
+      * @param totalAdvance
+      * @param bounds bounds of the text. Only required if high contrast text mode is enabled.
+      */
+-    DrawTextFunctor(const minikin::Layout& layout, Canvas* canvas, const Paint& paint, float x,
++    DrawTextFunctor(const minikin::Layout& layout, Canvas* canvas, Paint& paint, float x,
+                     float y, float totalAdvance)
+             : layout(layout)
+             , canvas(canvas)
+@@ -196,7 +217,15 @@ public:
+             , y(y)
+             , totalAdvance(totalAdvance)
+             , underlinePosition(0)
+-            , underlineThickness(0) {}
++            , underlineThickness(0) {
++        // E-ink text: the colour and the glyph rendering are the same for every font run of the
++        // call (a run changes only the typeface and fakery), so they are decided once here.
++        einkText = uirenderer::Properties::isEinkText();
++        if (einkText) {
++            einkColor = snapTextColorForEink(paint);
++            einkGlyphs = uirenderer::Properties::getEinkGlyphs();
++        }
++    }
+ 
+     void operator()(size_t start, size_t end) {
+         auto glyphFunc = [&](uint16_t* text, float* positions) {
+@@ -229,18 +258,17 @@ public:
+             innerPaint.setStyle(SkPaint::kFill_Style);
+             canvas->drawGlyphs(glyphFunc, glyphCount, innerPaint, x, y, totalAdvance);
+             gDrawTextBlobMode = DrawTextBlobMode::Normal;
+-        } else if (uirenderer::Properties::isEinkText()) {
+-            // (No CC_UNLIKELY: on an e-ink device this is every text run.)
+-            const std::optional<SkColor4f> snapped = snapTextColorForEink(paint);
+-            const int glyphMode = uirenderer::Properties::getEinkGlyphs();
+-            if (!snapped && glyphMode <= 0) {
+-                canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
+-            } else {
+-                Paint einkPaint(paint);
+-                if (snapped) einkPaint.setColor(*snapped);
+-                if (glyphMode > 0) applyEinkGlyphs(&einkPaint, glyphMode);
+-                canvas->drawGlyphs(glyphFunc, glyphCount, einkPaint, x, y, totalAdvance);
+-            }
++        } else if (einkText && (einkColor || einkGlyphs > 0)) {
++            // (No CC_UNLIKELY: on an e-ink device this is every text run.) Drawn with the run's
++            // own paint, changed for the draw and put back right after: no copy of the paint per
++            // run, and the underline below is measured as before.
++            const SkColor4f color = paint.getColor4f();
++            const EinkFontState font = EinkFontState::of(paint.getSkFont());
++            if (einkColor) paint.setColor(*einkColor);
++            if (einkGlyphs > 0) applyEinkGlyphs(&paint, einkGlyphs);
++            canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
++            paint.setColor(color);
++            font.restore(&paint.getSkFont());
+         } else {
+             // standard draw path
+             canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
+@@ -279,7 +307,10 @@ public:
+ private:
+     const minikin::Layout& layout;
+     Canvas* canvas;
+-    const Paint& paint;
++    Paint& paint;
++    bool einkText = false;
++    std::optional<SkColor4f> einkColor;
++    int einkGlyphs = 0;
+     float x;
+     float y;
+     float totalAdvance;
+-- 
+2.50.1 (Apple Git-155)
+

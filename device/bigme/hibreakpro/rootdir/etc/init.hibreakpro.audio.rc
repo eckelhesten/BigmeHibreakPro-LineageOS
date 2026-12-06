@@ -1,0 +1,11 @@
+# HiBreak Pro audio: settings for the stock MediaTek audio HAL (audio.primary.mt6877.so).
+
+on post-fs
+    # USB audio output period (issue 15). The HAL reads this whenever it opens a USB output
+    # (AudioUSBCenter::getOutPeriodUs, default 5333 us) and keeps 2 periods at 48 kHz or less
+    # (4 up to 96 kHz, 8 up to 192 kHz), so stock buffers ~10.7 ms. Its USB writer thread
+    # (mix1:0, SCHED_RR 1) waits up to ~12 ms behind the e-ink driver's kernel threads
+    # (clean_task_*, FIFO 95) while the screen updates, and the buffer runs dry: dropouts on
+    # every USB DAC while scrolling. 20 ms periods keep >= 20 ms queued; the HAL reports the
+    # larger latency, so A/V sync holds. Costs ~30 ms latency on USB output only.
+    setprop vendor.audio.usb.out.period_us 20000

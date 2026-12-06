@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Input devices the input system never opens (/system/etc/excluded-input-devices.xml, read by
+     InputManagerService.getExcludedDeviceNames; EventHub skips devices with these names).
+
+     madev: the MicroArray side fingerprint sensor's key device (/dev/input/event4). The driver
+     reports finger contact on the power-button sensor as KEY_FN_F7 / KEY_FN_F9 (and declares
+     KEY_POWER and KEY_FN_F1-F6 for its navigation gestures). Through Generic.kl those reach apps
+     as F7 and F9, so touching the power button types function keys (issue 11; stock does the
+     same). Android uses none of it: fingerprint reads go through the fingerprint HAL
+     (/dev/madev0), finger state for the e-ink panel comes from the HAL's acquire callbacks, and
+     the power button itself is mtk-kpd. -->
+<devices>
+    <device name="madev" />
+</devices>

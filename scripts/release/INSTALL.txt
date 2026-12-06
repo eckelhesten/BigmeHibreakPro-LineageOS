@@ -20,16 +20,25 @@ Before you start:
 IMPORTANT: Do NOT run `fastboot flashing lock` after installing LineageOS!
 Relocking the bootloader on an unofficial ROM causes a bootloop that requires `mtkclient` to recover.
 
-Install, on macOS or Linux:
+Install, on macOS or Linux (wipes the phone):
   bash flash.sh
 
-Install, on Windows (PowerShell):
+Install, on Windows PowerShell (wipes the phone):
   powershell -ExecutionPolicy Bypass -File .\flash.ps1
 
   Both scripts verify checksums, the model and region, and the unlocked state, ask you to type YES,
-  flash LineageOS recovery + all partitions onto your active slot, wipe data/metadata, and reboot.
+  flash LineageOS recovery, sync your phone's firmware to the inactive slot (so future OTAs always
+  boot cleanly), flash all partitions onto your active slot, wipe data/metadata, and reboot.
   If a step fails, DO NOT REBOOT - fix the cable/port and re-run the script to resume safely from
   fastboot.
+
+Upgrading from an older LineageOS build (1.0.0-1.1.0) WITHOUT wiping data:
+  If you already installed LineageOS of the SAME flavour (vanilla / microg / gapps) and want to
+  sync the inactive slot's firmware + upgrade in place (keeping all apps and data):
+    macOS/Linux:  bash flash.sh --upgrade
+    Windows:      powershell -ExecutionPolicy Bypass -File .\flash.ps1 -Upgrade
+  After upgrading this way once, future on-phone updates via Updater > "Install local update" will
+  keep both slots synced automatically.
 
 Install by hand (if you prefer not to use the scripts):
   First verify the images and phone over adb:
@@ -43,6 +52,7 @@ Install by hand (if you prefer not to use the scripts):
   fastboot flash boot_<slot> boot.img
   fastboot reboot fastboot
   fastboot snapshot-update cancel           # ignore error if no update is in progress
+  fastboot oem sync-firmware
   fastboot flash system_<slot> system.img
   fastboot flash system_ext_<slot> system_ext.img
   fastboot flash product_<slot> product.img

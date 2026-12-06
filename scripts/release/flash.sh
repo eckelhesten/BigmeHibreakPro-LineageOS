@@ -1,21 +1,38 @@
 #!/usr/bin/env bash
-# First install of LineageOS for the Bigme HiBreak Pro (B/W EEA), from this folder's images.
+# First install (or no-wipe --upgrade) of LineageOS for the Bigme HiBreak Pro (B/W EEA).
 # Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
 # firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
 # image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
 # phone's own stock version doesn't matter.
 #
-# WIPES THE PHONE. Stops at the first error and leaves the phone in fastboot; if anything fails,
-# DO NOT REBOOT - fix the cable/port and re-run `bash flash.sh` to resume safely.
+# Usage:
+#   bash flash.sh            Clean install (WIPES THE PHONE)
+#   bash flash.sh --upgrade  No-wipe upgrade for phones already running LineageOS (syncs inactive
+#                            slot firmware and upgrades the active slot without wiping data)
+#
+# Stops at the first error and leaves the phone in fastboot; if anything fails, DO NOT REBOOT -
+# fix the cable/port and re-run the same command to resume safely.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 # Product names from ro.vendor.build.fingerprint (Bigme/<product>/...) this package installs on.
 SUPPORTED_PRODUCTS="HiBreak_EEA"
 FLASHING=0
+UPGRADE=0
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
+
+for arg in "$@"; do
+  case "$arg" in
+    --upgrade) UPGRADE=1 ;;
+    -h|--help)
+      echo "Usage: bash flash.sh [--upgrade]"
+      exit 0
+      ;;
+    *) die "unknown option '$arg' (usage: bash flash.sh [--upgrade])" ;;
+  esac
+done
 
 on_exit() {
   local rc=$?
@@ -125,6 +142,12 @@ fastboot --version >/dev/null 2>&1 || die "fastboot --version failed: check your
 step "Checking the images"
 [ -s SHA256SUMS ] || die "SHA256SUMS is missing or empty"
 if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
+[ -s FLAVOR ] || die "FLAVOR file is missing or empty"
+pkg_flavor=$(tr -d '\r\n' < FLAVOR)
+case "$pkg_flavor" in
+  vanilla|microg|gapps) ;;
+  *) die "unexpected package FLAVOR '${pkg_flavor}'" ;;
+esac
 
 step "Detecting the phone"
 one_device
@@ -174,7 +197,17 @@ if [ "$mode" = adb ]; then
     a|b) ;;
     *) die "unexpected active slot '${raw_slot}'" ;;
   esac
-  echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}), unlocked, slot ${slot}"
+
+  if [ "$UPGRADE" = 1 ]; then
+    running_flavor=$(adb shell getprop ro.hibreak.flavor </dev/null | tr -d '\r')
+    [ -n "$running_flavor" ] || die "--upgrade is only for phones already running LineageOS (ro.hibreak.flavor is unset); run without --upgrade for a clean install"
+    if [ "$running_flavor" != "$pkg_flavor" ]; then
+      die "--upgrade cannot switch flavours (phone is '${running_flavor}', package is '${pkg_flavor}'). Switching flavours without wiping corrupts app data; run without --upgrade for a clean install"
+    fi
+    echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}, flavour ${running_flavor}), unlocked, slot ${slot}"
+  else
+    echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}), unlocked, slot ${slot}"
+  fi
 else
   # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
   serial=$(fb_var serialno)
@@ -207,15 +240,25 @@ else
   echo
   echo "WARNING: Firmware region (${SUPPORTED_PRODUCTS}) cannot be verified in fastboot mode."
   echo "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA."
+  if [ "$UPGRADE" = 1 ]; then
+    echo "WARNING: Installed flavour cannot be verified in fastboot mode; only continue if the phone already runs ${pkg_flavor}."
+  fi
   read -r -p "Type EEA to confirm this is an EEA HiBreak Pro: " region_answer
   [ "$region_answer" = EEA ] || die "cancelled"
 fi
 
 echo
 echo "Tip: use a known-good USB cable connected directly to a rear port on your computer."
-echo "This ERASES everything on the phone and installs LineageOS onto slot ${slot}."
-read -r -p "Type YES to continue: " answer
-[ "$answer" = YES ] || die "cancelled"
+if [ "$UPGRADE" = 1 ]; then
+  other_slot=$([ "$slot" = a ] && echo b || echo a)
+  echo "This UPGRADES LineageOS (${pkg_flavor}) on slot ${slot} and syncs firmware to slot ${other_slot} WITHOUT wiping your data."
+  read -r -p "Type UPGRADE to continue: " answer
+  [ "$answer" = UPGRADE ] || die "cancelled"
+else
+  echo "This ERASES everything on the phone and installs LineageOS (${pkg_flavor}) onto slot ${slot}."
+  read -r -p "Type YES to continue: " answer
+  [ "$answer" = YES ] || die "cancelled"
+fi
 
 FLASHING=1
 
@@ -250,9 +293,15 @@ if [ "$mode" = fastbootd ]; then
 
   snap=$(fb_var snapshot-update-status)
   if [ -n "$snap" ] && [ "$snap" != none ]; then
+    if [ "$UPGRADE" = 1 ]; then
+      die "a previous OTA update is still finishing (${snap}): reboot into Android, wait ~2 minutes for it to finish, then re-run flash.sh --upgrade"
+    fi
     step "Cancelling pending Virtual A/B snapshot (${snap})"
     fastboot snapshot-update cancel
   fi
+
+  step "Syncing firmware to inactive slot"
+  fastboot oem sync-firmware
 
   step "Flashing system, system_ext, product, vendor (slot ${slot})"
   fastboot flash "system_${slot}" system.img
@@ -276,9 +325,13 @@ fastboot flash "vbmeta_${slot}" vbmeta.img
 fastboot flash "vbmeta_system_${slot}" vbmeta_system.img
 fastboot flash "vbmeta_vendor_${slot}" vbmeta_vendor.img
 
-step "Wiping data and metadata"
-fastboot -w
-fastboot format:ext4 metadata
+if [ "$UPGRADE" = 1 ]; then
+  step "Keeping user data and metadata (--upgrade)"
+else
+  step "Wiping data and metadata"
+  fastboot -w
+  fastboot format:ext4 metadata
+fi
 
 FLASHING=0
 step "Rebooting into LineageOS (the first boot takes a few minutes)"

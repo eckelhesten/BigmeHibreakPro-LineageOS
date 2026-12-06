@@ -22,7 +22,8 @@ for i in boot dtbo vbmeta vbmeta_system vbmeta_vendor system system_ext product 
 done
 cp "$here/flash.sh" "$here/flash.ps1" "$here/INSTALL.txt" "$stage/"
 chmod +x "$stage/flash.sh"
-(cd "$stage" && sha boot.img dtbo.img vbmeta.img vbmeta_system.img vbmeta_vendor.img system.img system_ext.img product.img vendor.img > SHA256SUMS)
+printf '%s\n' "$F" > "$stage/FLAVOR"
+(cd "$stage" && sha FLAVOR boot.img dtbo.img vbmeta.img vbmeta_system.img vbmeta_vendor.img system.img system_ext.img product.img vendor.img > SHA256SUMS)
 rm -f "$OUT/$name.zip"
 (cd "$OUT/stage" && zip -q -6 -r "$OUT/$name.zip" "$name")
 cleanup

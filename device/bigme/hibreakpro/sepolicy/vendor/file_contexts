@@ -10,3 +10,6 @@
 /dev/block/by-name/cache                u:object_r:cache_block_device:s0
 /dev/block/by-name/recovery             u:object_r:recovery_block_device:s0
 /dev/block/by-name/frp                  u:object_r:frp_block_device:s0
+/dev/block/by-name/(lk|tee|gz|md1img|scp|sspm|spmfw|dpm|mcupm|pi_img|cam_vpu[1-3])(_[ab])?  u:object_r:hibreak_fw_block_device:s0
+/dev/block/sd[ab]                                                                           u:object_r:hibreak_preloader_block_device:s0
+/dev/block/by-name/preloader(_[ab])?                                                        u:object_r:hibreak_preloader_block_device:s0

@@ -1,14 +1,19 @@
-﻿# First install of LineageOS for Bigme Hibreak Pro (B/W EEA), from this folder's images.
+﻿# First install (or no-wipe -Upgrade) of LineageOS for Bigme Hibreak Pro (B/W EEA).
 # Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
 # firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
 # image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
 # phone's own stock version doesn't matter.
 #
 # Run from PowerShell in this folder:
-#   powershell -ExecutionPolicy Bypass -File .\flash.ps1
+#   powershell -ExecutionPolicy Bypass -File .\flash.ps1            (clean install, WIPES THE PHONE)
+#   powershell -ExecutionPolicy Bypass -File .\flash.ps1 -Upgrade   (no-wipe upgrade + firmware sync)
 #
-# WIPES THE PHONE. Stops at the first error and leaves the phone in fastboot; if anything fails,
-# DO NOT REBOOT - fix the cable/port and re-run flash.ps1 to resume safely.
+# Stops at the first error and leaves the phone in fastboot; if anything fails, DO NOT REBOOT -
+# fix the cable/port and re-run the same command to resume safely.
+
+param(
+    [switch]$Upgrade
+)
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -218,6 +223,13 @@ try {
     if ($checked -eq 0) {
         Fail "SHA256SUMS lists no images."
     }
+    if (-not (Test-Path -LiteralPath "FLAVOR")) {
+        Fail "FLAVOR file not found in $PSScriptRoot"
+    }
+    $pkgFlavor = (Get-Content -LiteralPath "FLAVOR" -Raw).Trim()
+    if (@("vanilla", "microg", "gapps") -notcontains $pkgFlavor) {
+        Fail "Unexpected package FLAVOR '$pkgFlavor'."
+    }
 
     Write-Step "Detecting the phone"
     Assert-OneDevice
@@ -268,7 +280,18 @@ try {
         if ($slot -ne "a" -and $slot -ne "b") {
             Fail "Unexpected active slot '$rawSlot'."
         }
-        Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build), unlocked, slot $slot"
+        if ($Upgrade) {
+            $runningFlavor = Get-AdbProp "ro.hibreak.flavor"
+            if ($runningFlavor -eq "") {
+                Fail "-Upgrade is only for phones already running LineageOS (ro.hibreak.flavor is unset); run without -Upgrade for a clean install."
+            }
+            if ($runningFlavor -ne $pkgFlavor) {
+                Fail "-Upgrade cannot switch flavours (phone is '$runningFlavor', package is '$pkgFlavor'). Switching flavours without wiping corrupts app data; run without -Upgrade for a clean install."
+            }
+            Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build, flavour $runningFlavor), unlocked, slot $slot"
+        } else {
+            Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build), unlocked, slot $slot"
+        }
     } else {
         # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
         $serial = Get-FastbootVar "serialno"
@@ -303,6 +326,9 @@ try {
         Write-Host ""
         Write-Host "WARNING: Firmware region ($($SupportedProducts -join ', ')) cannot be verified in fastboot mode." -ForegroundColor Yellow
         Write-Host "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA." -ForegroundColor Yellow
+        if ($Upgrade) {
+            Write-Host "WARNING: Installed flavour cannot be verified in fastboot mode; only continue if the phone already runs $pkgFlavor." -ForegroundColor Yellow
+        }
         $regionAnswer = Read-Host "Type EEA to confirm this is an EEA HiBreak Pro"
         if ($regionAnswer -cne "EEA") {
             Fail "Cancelled."
@@ -311,10 +337,19 @@ try {
 
     Write-Host ""
     Write-Host "Tip: use a known-good USB cable connected directly to a rear port on your computer."
-    Write-Host "This ERASES everything on the phone and installs LineageOS onto slot $slot."
-    $answer = Read-Host "Type YES to continue"
-    if ($answer -cne "YES") {
-        Fail "Cancelled."
+    if ($Upgrade) {
+        $otherSlot = if ($slot -eq "a") { "b" } else { "a" }
+        Write-Host "This UPGRADES LineageOS ($pkgFlavor) on slot $slot and syncs firmware to slot $otherSlot WITHOUT wiping your data."
+        $answer = Read-Host "Type UPGRADE to continue"
+        if ($answer -cne "UPGRADE") {
+            Fail "Cancelled."
+        }
+    } else {
+        Write-Host "This ERASES everything on the phone and installs LineageOS ($pkgFlavor) onto slot $slot."
+        $answer = Read-Host "Type YES to continue"
+        if ($answer -cne "YES") {
+            Fail "Cancelled."
+        }
     }
 
     $script:Flashing = $true
@@ -347,9 +382,15 @@ try {
 
         $snap = Get-FastbootVar "snapshot-update-status"
         if ($snap -ne "" -and $snap -ne "none") {
+            if ($Upgrade) {
+                throw "A previous OTA update is still finishing ($snap): reboot into Android, wait ~2 minutes for it to finish, then re-run flash.ps1 -Upgrade."
+            }
             Write-Step "Cancelling pending Virtual A/B snapshot ($snap)"
             Invoke-Native fastboot @("snapshot-update", "cancel")
         }
+
+        Write-Step "Syncing firmware to inactive slot"
+        Invoke-Native fastboot @("oem", "sync-firmware")
 
         Write-Step "Flashing system, system_ext, product, vendor (slot $slot)"
         Invoke-Native fastboot @("flash", "system_$slot", "system.img")
@@ -373,9 +414,13 @@ try {
     Invoke-Native fastboot @("flash", "vbmeta_system_$slot", "vbmeta_system.img")
     Invoke-Native fastboot @("flash", "vbmeta_vendor_$slot", "vbmeta_vendor.img")
 
-    Write-Step "Wiping data and metadata"
-    Invoke-Native fastboot @("-w")
-    Invoke-Native fastboot @("format:ext4", "metadata")
+    if ($Upgrade) {
+        Write-Step "Keeping user data and metadata (-Upgrade)"
+    } else {
+        Write-Step "Wiping data and metadata"
+        Invoke-Native fastboot @("-w")
+        Invoke-Native fastboot @("format:ext4", "metadata")
+    }
 
     $script:Flashing = $false
     Write-Step "Rebooting into LineageOS (the first boot takes a few minutes)"

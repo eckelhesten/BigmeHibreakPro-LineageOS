@@ -1,0 +1,10 @@
+# Recovery-only block device types and rules for fastbootd (`fastboot oem sync-firmware`)
+# and recovery (`update_engine_sideload`). Normal Android boots use the prebuilt stock vendor.img
+# policy, where update_engine_31_0 already has access to all 13 firmware partition types.
+type hibreak_fw_block_device, dev_type;
+type hibreak_preloader_block_device, dev_type;
+
+recovery_only(`
+  allow { fastbootd recovery } hibreak_fw_block_device:blk_file rw_file_perms;
+  allow { fastbootd recovery } hibreak_preloader_block_device:blk_file r_file_perms;
+')

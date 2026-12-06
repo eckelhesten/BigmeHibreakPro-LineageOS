@@ -105,6 +105,11 @@ ifneq ($(HIBREAK_FLAVOR),gapps)
 PRODUCT_SYSTEM_PROPERTIES += ro.hibreak.microg=true
 endif
 
+# The fingerprint sensor's key device sends F7/F9 when the power button is touched; the input
+# system ignores it (configs/input/excluded-input-devices.xml, issue 11).
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/configs/input/excluded-input-devices.xml:$(TARGET_COPY_OUT_SYSTEM)/etc/excluded-input-devices.xml
+
 ifeq ($(HIBREAK_FLAVOR),microg)
 # GmsCore and Companion as privileged apps on /product. The modules come from vendor/microg (its
 # own Soong namespace, so MindTheGapps' GmsCore can sit in the same tree), which
@@ -156,7 +161,7 @@ PRODUCT_COPY_FILES += \
 # Fastbootd (userspace fastboot for flashing logical partitions) and recovery boot-control HAL
 PRODUCT_PACKAGES += \
     fastbootd \
-    android.hardware.fastboot@1.1-impl-mock \
+    android.hardware.fastboot@1.1-impl-hibreak \
     android.hardware.boot@1.2-impl.recovery
 
 # Offline charging (on charger / KPOC): AOSP charger handles Power-key boot while plugged in
@@ -172,6 +177,10 @@ PRODUCT_COPY_FILES += \
 # E-ink: system-side pieces the stock vendor composer expects
 PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/rootdir/etc/init.hibreakpro.eink.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.hibreakpro.eink.rc
+
+# Audio: settings for the stock MediaTek audio HAL (USB output period)
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/rootdir/etc/init.hibreakpro.audio.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.hibreakpro.audio.rc
 
 # Soong namespaces
 PRODUCT_SOONG_NAMESPACES += \

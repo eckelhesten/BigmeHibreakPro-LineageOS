@@ -1,0 +1,499 @@
+From 85d89e82ab954e8056c938a36f063196f6b327b3 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Fri, 4 Dec 2026 22:54:17 +0100
+Subject: [PATCH] sf: e-ink: release sleep hold with the sleep screen's own
+ frame
+
+Sleep-only speedup queued for 1.1.1 (wake/unlock holds stay on 1.1.0):
+- SurfaceFlinger::composite tells EinkMotion whether the full-screen
+  "EinkSleepScreen#" overlay is visible and whether a visual layer
+  change occurred on the panel stack.
+- sleepWatcherLoop now also starts the sleep hold immediately when
+  vendor.xrz.hibreak_sleep transitions 0 -> 1 (when screen_release=1).
+- On going to sleep, EinkMotion releases the panel on the first frame
+  showing EinkSleepScreen (waiting only screen_quiet_ms=50 after the
+  previous composite and antiflicker_quiet_ms=850 after the last
+  0/0xb2/0xb3 awake frame so HWC's 600 ms anti-flicker recommit drops
+  harmlessly while disable_commit=1). Falls back to min_ms/max_ms/quiet_ms
+  when EinkSleepScreen does not appear (AOD off or screen_release=0).
+- Never mark mPageShown while asleep (sleepMode=0xb1 is a page mode).
+---
+ .../DisplayHardware/EinkMotion.cpp            | 188 ++++++++++++++----
+ .../DisplayHardware/EinkMotion.h              |  24 ++-
+ services/surfaceflinger/SurfaceFlinger.cpp    |  22 +-
+ 3 files changed, 191 insertions(+), 43 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 4e0ee65..1145196 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -186,6 +186,16 @@ void EinkMotion::reloadTunables() {
+     c.fingerWindow =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.finger_window_ms", 600));
+     c.fingerMax = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.finger_max_ms", 800));
++    c.screenRelease = base::GetBoolProperty("debug.sf.eink_sleep.screen_release", true);
++    // The composer's disable_commit check for a frame came 1-46 ms after its present (perfetto,
++    // 2026-11-28: present to DRM_IOCTL_EINK_UPDATE).
++    c.screenQuiet =
++            ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.screen_quiet_ms", 50));
++    // HWC queues a ~650 ms anti-flicker recommit after a 0/0xb2/0xb3 commit; if the sleep hold
++    // lets go sooner (locking right after scrolling), that leftover recommit fires a full-screen
++    // mode=b1 (GLR16) mid-GC16, producing transient vertical dither columns on the sleep screen.
++    c.antiFlickerQuiet =
++            ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.antiflicker_quiet_ms", 850));
+     mConfig = c;
+ }
+ 
+@@ -325,6 +335,9 @@ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
+     mFreezeForSleep = false;
+     mFreezeForUnlock = false;
+     mFreezeStart = now;
++    mScreenReadyAt = 0;
++    mScreenSafeAt = 0;
++    mRepaintPending = false;
+     mTurnChange = 0.f; // this frame's change comes with its onComposed
+     base::SetProperty(kDisableCommitProperty, "1");
+     mCondition.notify_one();
+@@ -386,9 +399,71 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     mFreezeForUnlock = false;
+     mFingerHeld = false;
+     mFreezeStart = now;
++    mScreenReadyAt = 0;
++    mScreenSafeAt = 0;
++    mRepaintPending = false;
++    if (asleep) mPageShown = false;
+     ALOGI("%s: panel held", asleep ? "going to sleep" : "waking up");
+ }
+ 
++void EinkMotion::noteAntiFlickerMode(uint32_t mode, nsecs_t now) {
++    const uint32_t low = mode & 0xffu;
++    if (low == 0u || low == 0xb2u || low == 0xb3u) {
++        mLastAntiFlickerFrame = now;
++    }
++}
++
++void EinkMotion::releaseWithSleepScreen(nsecs_t now) {
++    // In this frame (mFreezeForSleep is true): it is presented right after onComposite returns,
++    // with commits allowed and the GC16 one-shot armed before disable_commit returns to 0.
++    if (!mForceArmed) {
++        const uint32_t show = holdShow();
++        if (show != 0) base::SetProperty(kForceModeProperty, std::to_string(show));
++        mForceArmed = true;
++        mArmedShow = show;
++    }
++    base::SetProperty(kDisableCommitProperty, "0");
++    ALOGI("asleep: panel released after %d ms, in the first frame with the sleep screen",
++          static_cast<int>(ns2ms(now - mFreezeStart)));
++    mFrozen = false;
++    mFreezeForSleep = false;
++    mFreezeForUnlock = false;
++    mForceArmed = false;
++    mArmedShow = 0;
++    mFingerHeld = false;
++    mScreenReadyAt = 0;
++    mScreenSafeAt = 0;
++    mStreak = 0;
++    mLastFrame = 0; // the frame of the release is no motion
++    // Had the composer decided about this frame before the release, the one-shot goes out with a
++    // repaint instead (it reaches the panel without new buffers); otherwise the repaint has
++    // nothing new and the composer skips it.
++    mRepaintPending = true;
++    mCondition.notify_one();
++}
++
++void EinkMotion::onSleepChange(nsecs_t now) {
++    // The mode to come back to is the page mode, not ours for the status bar (the lock
++    // screen shows it too).
++    uint32_t sleepBase = 0;
++    if (mFast && mBarsActive && mBase == mConfig.barsMode) {
++        mBase = mBarsBase;
++        mBarsActive = false;
++    } else if (!mFast) {
++        // Going to sleep from a reader's menu (also during a wake or unlock hold: the lock
++        // screen shows the status bar): the sleep mode goes straight over barsMode, and the
++        // page mode is the one to come back to.
++        if (!(mConfig.asleep && mConfig.sleepMode != 0 && takeBarsBase(&sleepBase))) {
++            endBars();
++        }
++    }
++    beginSleepTransition(mConfig.asleep, now, sleepBase);
++    // An unlock seen while still asleep (its signal came first: a fingerprint match that
++    // woke the phone hides the keyguard at once) is shown with this wake-up.
++    if (!mAsleep && mUnlockPending) beginUnlockHold(now);
++    mUnlockPending = false;
++}
++
+ void EinkMotion::beginUnlockHold(nsecs_t now) {
+     // Going to sleep wins (the sleep screen is what the panel has to show).
+     if (mFrozen && mFreezeForSleep) return;
+@@ -409,6 +484,9 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+     mFreezeForSleep = false;
+     mFreezeForUnlock = true;
+     mFreezeStart = now;
++    mScreenReadyAt = 0;
++    mScreenSafeAt = 0;
++    mRepaintPending = false;
+     ALOGI("unlocking: panel held%s", extended ? " (wake hold extended)" : "");
+     mCondition.notify_one();
+ }
+@@ -426,22 +504,21 @@ nsecs_t EinkMotion::fingerReadingUntil() {
+ }
+ 
+ void EinkMotion::sleepWatcherLoop() {
+-    // Start wake holds right when system_server clears vendor.xrz.hibreak_sleep (~140 ms before
+-    // the first post-setPowerMode(ON) composite) while preserving all wakeMin/wakeMax/SFPS guards.
++    // Start sleep/wake holds right when system_server updates vendor.xrz.hibreak_sleep
++    // (~140 ms before the first post-setPowerMode(ON) composite on wake, and immediately on key
++    // release on sleep) while preserving all wakeMin/wakeMax/SFPS guards.
+     const prop_info* pi = findWhenThere(kSleepProperty);
+     uint32_t serial = __system_property_serial(pi);
+     while (true) {
+         uint32_t newSerial = serial;
+         __system_property_wait(pi, serial, &newSerial, nullptr);
+         serial = newSerial;
+-        if (einkPropBool(pi, false)) continue; // only accelerate waking up (1 -> 0)
+         std::lock_guard lock(mMutex);
+         reloadConfigIfChanged();
+-        if (mConfig.sleep && mConfig.earlyWake && !mConfig.asleep && mAsleep) {
+-            const nsecs_t now = systemTime();
+-            beginSleepTransition(false, now, 0);
+-            if (mUnlockPending) beginUnlockHold(now);
+-            mUnlockPending = false;
++        if (!mConfig.sleep || mConfig.asleep == mAsleep) continue;
++        if ((mConfig.asleep && mConfig.screenRelease) ||
++            (!mConfig.asleep && mConfig.earlyWake)) {
++            onSleepChange(systemTime());
+             mCondition.notify_one();
+         }
+     }
+@@ -483,15 +560,16 @@ void EinkMotion::onComposed(float changed) {
+     mCondition.notify_one();
+ }
+ 
+-void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible) {
++void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
++                             bool visualChange) {
+     std::lock_guard lock(mMutex);
+     mComposePending = true;
+-    compositeLocked(imeVisible, damage, barsVisible);
+-    // A picture shown outside a page mode (FAST, a reader's menu, Default), or held for sleep,
+-    // waking up or unlocking (those go out in their own one-shot, NORMAL when waking up): the
+-    // panel no longer shows a page.
++    compositeLocked(imeVisible, damage, barsVisible, sleepScreen, visualChange);
++    // A picture shown outside a page mode (FAST, a reader's menu, Default), while asleep
++    // (sleepMode is HD = 0xb1, which is a page mode), or held for sleep, waking up or unlocking
++    // (those go out in their own one-shot): the panel no longer shows a page.
+     const bool pageMode = isPageMode(readMode());
+-    if (!pageMode || (mFrozen && !mFreezeForTurn)) mPageShown = false;
++    if (!pageMode || mAsleep || (mFrozen && !mFreezeForTurn)) mPageShown = false;
+     // Page tracking for this composition (onComposed): while the panel shows a page, the composed
+     // picture is kept as the reference and a frame of a held page turn is measured against it.
+     // Otherwise the reference is unknown, so the next page turn is a full page update: unchanged
+@@ -503,9 +581,12 @@ void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible) {
+     compositionengine::impl::Output::setEinkPageTracking(track);
+ }
+ 
+-void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible) {
++void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
++                                   bool visualChange) {
+     reloadConfigIfChanged();
+     const nsecs_t now = systemTime();
++    const nsecs_t prevComposite = mLastComposite;
++    mLastComposite = now;
+     mBarsVisible = barsVisible;
+     if (!mConfig.sleep && mAsleep) {
+         if (mFrozen) {
+@@ -514,10 +595,14 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+             mFreezeForSleep = false;
+             mFreezeForUnlock = false;
+             mFreezeForTurn = false;
++            mScreenReadyAt = 0;
++            mScreenSafeAt = 0;
++            mRepaintPending = false;
+         }
+         if (mForceArmed) {
+             base::SetProperty(kForceModeProperty, "-1");
+             mForceArmed = false;
++            mArmedShow = 0;
+         }
+         if (mSleepModeSet && ownsMode(mSleepWritten, mSleepWrittenSerial)) {
+             writeMode(mSleepBase);
+@@ -525,27 +610,8 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         mSleepModeSet = false;
+         mAsleep = false;
+     }
+-    if (mConfig.sleep && mConfig.asleep != mAsleep) {
+-        // The mode to come back to is the page mode, not ours for the status bar (the lock
+-        // screen shows it too).
+-        uint32_t sleepBase = 0;
+-        if (mFast && mBarsActive && mBase == mConfig.barsMode) {
+-            mBase = mBarsBase;
+-            mBarsActive = false;
+-        } else if (!mFast) {
+-            // Going to sleep from a reader's menu (also during a wake or unlock hold: the lock
+-            // screen shows the status bar): the sleep mode goes straight over barsMode, and the
+-            // page mode is the one to come back to.
+-            if (!(mConfig.asleep && mConfig.sleepMode != 0 && takeBarsBase(&sleepBase))) {
+-                endBars();
+-            }
+-        }
+-        beginSleepTransition(mConfig.asleep, now, sleepBase);
+-        // An unlock seen while still asleep (its signal came first: a fingerprint match that
+-        // woke the phone hides the keyguard at once) is shown with this wake-up.
+-        if (!mAsleep && mUnlockPending) beginUnlockHold(now);
+-        mUnlockPending = false;
+-    }
++    // Normally seen first by sleepWatcherLoop when screen_release / early_wake is on.
++    if (mConfig.sleep && mConfig.asleep != mAsleep) onSleepChange(now);
+     // The keyguard went away (after a wake in the same composite, if both came together).
+     if (!mUnlockKnown) {
+         mUnlockSeen = mConfig.unlock; // a value from before SurfaceFlinger started is no unlock
+@@ -593,6 +659,26 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     // a one-shot is armed): for the render pass's mirror of the kernel's dither type.
+     compositionengine::impl::Output::setEinkNewContent(damage > 0.f);
+     if (mFrozen) {
++        // Going to sleep: let the panel go on the first frame showing the sleep screen, once the
++        // frame before it and any pending pre-sleep anti-flicker recommit are old enough. Wake and
++        // unlock holds keep their existing timer/SFPS rules.
++        if (mConfig.screenRelease && mFreezeForSleep) {
++            if (!sleepScreen) {
++                mScreenReadyAt = 0;
++                mScreenSafeAt = 0;
++            } else if (mScreenReadyAt == 0) {
++                mScreenReadyAt = now;
++                mScreenSafeAt = prevComposite != 0 ? prevComposite + mConfig.screenQuiet : now;
++                if (mConfig.antiFlickerQuiet > 0 && mLastAntiFlickerFrame != 0) {
++                    mScreenSafeAt = std::max(mScreenSafeAt,
++                                             mLastAntiFlickerFrame + mConfig.antiFlickerQuiet);
++                }
++                if (now >= mScreenSafeAt) {
++                    releaseWithSleepScreen(now);
++                    return;
++                }
++            }
++        }
+         // A finger or the keyboard during a held page turn: that is interaction, show it FAST.
+         if (mFreezeForTurn && (mConfig.touchDown || (mConfig.ime && imeVisible))) {
+             mFreezeStart = now - mConfig.cleanHold;
+@@ -654,6 +740,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+                 mFast = true;
+                 mMotionEnd = now;
+                 mTouchHoldSince = 0;
++                noteAntiFlickerMode(mWritten, now);
+                 mCondition.notify_one();
+                 return;
+             }
+@@ -684,6 +771,9 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         return;
+     }
+     if (wantFast && !mFast && !isFast(current)) enterFast(current, now);
++    if (visualChange || damage > 0.f) {
++        noteAntiFlickerMode(mFast ? mWritten : current, now);
++    }
+     // The thread ends the fast mode once the frames stop.
+     if (mFast) mCondition.notify_one();
+ }
+@@ -691,6 +781,14 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+ void EinkMotion::threadLoop() {
+     std::unique_lock lock(mMutex);
+     while (true) {
++        if (mRepaintPending) {
++            mRepaintPending = false;
++            const auto repaint = mRepaint;
++            lock.unlock();
++            if (repaint) repaint();
++            lock.lock();
++            continue;
++        }
+         if (mFrozen && mFreezeForTurn) {
+             const nsecs_t now = systemTime();
+             const nsecs_t quietAt = mLastFrame + mConfig.cleanQuiet;
+@@ -728,6 +826,7 @@ void EinkMotion::threadLoop() {
+                 mStreak = 0;
+                 mLastMotionFrame = 0;
+                 mTurnReleased = now;
++                noteAntiFlickerMode(mConfig.barsMode, now);
+                 ALOGI("page turn held %d ms: status bar, shown fast",
+                       static_cast<int>(ns2ms(now - mFreezeStart)));
+                 releasePanel(lock, /*repaint=*/true);
+@@ -759,6 +858,7 @@ void EinkMotion::threadLoop() {
+                 // settle into the page mode.
+                 enterFast(mTurnBase, now);
+                 armSettleForce(mConfig.fastMode, now);
++                noteAntiFlickerMode(mConfig.fastMode, now);
+             }
+             // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the composer's
+             // current mode). Measured on the composed pixels (onComposed), in a page mode: the
+@@ -823,6 +923,10 @@ void EinkMotion::threadLoop() {
+             nsecs_t due = std::min(mFreezeStart + maxHold,
+                                    std::max(mFreezeStart + minHold,
+                                             mLastFrame + mConfig.sleepQuiet));
++            // Sleep screen's own frame arrived: release once the frames before it and any
++            // pending pre-sleep anti-flicker timer are old enough.
++            const bool byScreen = mFreezeForSleep && mScreenReadyAt != 0;
++            if (byScreen) due = std::min(mFreezeStart + maxHold, mScreenSafeAt);
+             // Early wake hold started before the first post-wake composite: wait until at least
+             // one wake frame has been composed (bounded by maxHold) before releasing.
+             if (!mFreezeForSleep && !mFreezeForUnlock && mLastFrame < mFreezeStart) {
+@@ -884,17 +988,23 @@ void EinkMotion::threadLoop() {
+                 }
+             }
+             // The screen has settled: show it in one update.
+-            ALOGI("%s: panel released after %d ms%s%s",
++            ALOGI("%s: panel released after %d ms%s%s%s",
+                   mFreezeForSleep ? "asleep" : mFreezeForUnlock ? "unlocked" : "awake",
+                   static_cast<int>(ns2ms(now - mFreezeStart)),
++                  byScreen ? ", with the sleep screen" : "",
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "",
+                   intoPage ? ", into the page: fast, then the page" : "");
++            if (!mFreezeForSleep) {
++                noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
++            }
+             mFrozen = false;
+             mFreezeForSleep = false;
+             mFreezeForUnlock = false;
+             mForceArmed = false;
+             mArmedShow = 0;
+             mFingerHeld = false;
++            mScreenReadyAt = 0;
++            mScreenSafeAt = 0;
+             mStreak = 0;
+             releasePanel(lock, /*repaint=*/true);
+             continue;
+@@ -945,7 +1055,9 @@ void EinkMotion::threadLoop() {
+             writeMode(mBase);
+             if (mConfig.settleForce) {
+                 // A page mode's settle (the end of a scroll in a reader) is a page.
+-                armSettleForce(mBase != 0 ? pageWaveform(mBase) : 0xb2, now);
++                const uint32_t settleMode = mBase != 0 ? pageWaveform(mBase) : 0xb2;
++                armSettleForce(settleMode, now);
++                noteAntiFlickerMode(settleMode, now);
+                 if (isPageMode(mBase)) mPageShown = true;
+             }
+         }
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 657b2be..45030de 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -61,8 +61,11 @@ public:
+ 
+     // Called on the main thread for every composite, before it is presented. damage: the share
+     // of the screen that layers with a new buffer cover in this frame (0..1). barsVisible: the
+-    // status bar is on screen (an app showing a page full screen hides it).
+-    void onComposite(bool imeVisible, float damage = 1.f, bool barsVisible = false);
++    // status bar is on screen (an app showing a page full screen hides it). sleepScreen: the
++    // sleep screen's layer covers the panel in this frame. visualChange: a layer change or buffer
++    // damage occurred on the panel stack (used to track HWC's anti-flicker recommit window).
++    void onComposite(bool imeVisible, float damage = 1.f, bool barsVisible = false,
++                     bool sleepScreen = false, bool visualChange = true);
+ 
+     // Called on the main thread after each composite has been composed (after every
+     // onComposite): changed is the share of the panel's picture that differs from the frame
+@@ -152,6 +155,12 @@ private:
+         // wake hold waits for its result until .finger_max_ms after it began (0 = never waits).
+         nsecs_t fingerWindow = 0;
+         nsecs_t fingerMax = 0;
++        // Going to sleep: the sleep screen's own layer ends the sleep hold once the frames before
++        // it (and any pending pre-sleep anti-flicker timer) are old enough (.screen_release,
++        // .screen_quiet_ms = 50, .antiflicker_quiet_ms = 850).
++        bool screenRelease = true;
++        nsecs_t screenQuiet = 0;
++        nsecs_t antiFlickerQuiet = 0;
+     };
+ 
+     void reloadConfigIfChanged();
+@@ -179,14 +188,18 @@ private:
+     bool wakeIntoPage();
+     uint32_t holdShow();
+     // onComposite's work, under mMutex.
+-    void compositeLocked(bool imeVisible, float damage, bool barsVisible);
++    void compositeLocked(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
++                         bool visualChange);
+     void threadLoop();
+     void sleepWatcherLoop();
+     // Wakes the thread whenever the property changes (vendor.xrz.hibreak_touch, _finger): a
+     // finger lifted from the still screen or the fingerprint sensor's answer write no composite,
+     // and the thread used to look for them every 100 ms and 40 ms.
+     void signalWatcherLoop(const char* name);
++    void onSleepChange(nsecs_t now);
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
++    void releaseWithSleepScreen(nsecs_t now);
++    void noteAntiFlickerMode(uint32_t mode, nsecs_t now);
+     void beginUnlockHold(nsecs_t now);
+     // A finger is being read by the side sensor (an acquire within finger_window_ms): when that
+     // window ends, 0 = no finger.
+@@ -243,6 +256,11 @@ private:
+     bool mFreezeForTurn = false;  // the freeze holds a short animation in a page mode (a page turn)
+     bool mFreezeForUnlock = false; // the freeze holds the keyguard going away
+     bool mFingerHeld = false;     // the wake hold waited for the fingerprint sensor
++    nsecs_t mLastComposite = 0;   // the last composite of any kind (mLastFrame skips some)
++    nsecs_t mLastAntiFlickerFrame = 0; // last non-sleep 0/0xb2/0xb3 frame that arms HWC's recommit
++    nsecs_t mScreenReadyAt = 0;   // first sleep-screen frame during a sleep hold, 0 = not yet
++    nsecs_t mScreenSafeAt = 0;    // earliest safe release time (quiet + anti-flicker guards)
++    bool mRepaintPending = false; // threadLoop triggers one repaint after an immediate sleep release
+     bool mUnlockKnown = false;    // mUnlockSeen holds the value found at the first composite
+     uint64_t mUnlockSeen = 0;     // the last vendor.xrz.hibreak_unlock acted on
+     bool mUnlockPending = false;  // an unlock came while asleep: shown with the next wake-up
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index bd4233d..d7ba04a 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3261,12 +3261,17 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+         // layer (the screen, for the app or wallpaper behind).
+         // And whether the status bar or the notification shade is on screen (an e-reader shows
+         // its pages full screen, its menus, library and settings with the status bar).
++        // And whether the e-ink sleep screen is (SystemUI's window "EinkSleepScreen", above all
++        // others): visible, opaque, over the whole panel. EinkMotion lets the sleep hold go with
++        // the first frame that shows it.
+         // Only the panel's layers (not those of a virtual display, a recording or a mirror), and
+         // against the panel's area: a wallpaper wider than the screen (parallax) made the
+         // largest layer two to four screens, and a change on the home screen looked that much
+         // smaller.
+         bool imeVisible = false;
+         bool barsVisible = false;
++        bool sleepScreen = false;
++        bool visualChange = mainThreadRefreshArgs.updatingGeometryThisFrame;
+         float changed = 0.f;
+         float screen = 1.f;
+         std::optional<ui::LayerStack> panelStack;
+@@ -3277,10 +3282,17 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+             panel = display->getLayerStackSpaceRect().toFloatRect();
+             if (!panel.isEmpty()) screen = panel.getWidth() * panel.getHeight();
+         }
++        using LayerChanges = frontend::RequestedLayerState::Changes;
++        constexpr ftl::Flags<LayerChanges> kVisualChanges = LayerChanges::Buffer |
++                LayerChanges::Content | LayerChanges::Geometry | LayerChanges::Visibility |
++                LayerChanges::VisibleRegion | LayerChanges::Z | LayerChanges::Created |
++                LayerChanges::Destroyed | LayerChanges::Hierarchy;
+         for (const auto& [layer, layerFE] : layers) {
+             const auto& snapshot = layerFE->mSnapshot;
+-            if (!snapshot || !snapshot->isVisible) continue;
++            if (!snapshot) continue;
+             if (panelStack && snapshot->outputFilter.layerStack != *panelStack) continue;
++            if (!visualChange && snapshot->changes.any(kVisualChanges)) visualChange = true;
++            if (!snapshot->isVisible) continue;
+             FloatRect bounds = snapshot->transformedBounds;
+             const bool hasBounds = !bounds.isEmpty();
+             if (panelStack && !panel.isEmpty()) bounds = bounds.intersect(panel);
+@@ -3298,6 +3310,11 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+             if (!panelStack || panel.isEmpty()) {
+                 screen = std::max(screen, bounds.getWidth() * bounds.getHeight());
+             }
++            if (!sleepScreen && snapshot->alpha > 0.99f &&
++                snapshot->name.find("EinkSleepScreen#") != std::string::npos &&
++                bounds.getWidth() * bounds.getHeight() >= 0.95f * screen) {
++                sleepScreen = true;
++            }
+             if (!snapshot->changes.test(frontend::RequestedLayerState::Changes::Buffer)) continue;
+             const Rect damageBounds = snapshot->surfaceDamage.getBounds();
+             if (damageBounds.isValid() && !damageBounds.isEmpty()) {
+@@ -3346,7 +3363,8 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+                 changed += bounds.getWidth() * bounds.getHeight();
+             }
+         }
+-        EinkMotion::get().onComposite(imeVisible, std::min(1.f, changed / screen), barsVisible);
++        EinkMotion::get().onComposite(imeVisible, std::min(1.f, changed / screen), barsVisible,
++                                      sleepScreen, visualChange || changed > 0.f);
+     }
+ 
+     // E-ink page tracking (renderengine/EinkTrack.h): this frame's token, for its result.

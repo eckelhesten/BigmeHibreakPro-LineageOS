@@ -1,0 +1,495 @@
+From f073335a65735bfa2bb11ef7b5fc0784198b9cce Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Fri, 4 Dec 2026 16:59:27 +0000
+Subject: [PATCH] Sync inactive-slot firmware before switching A/B slot on
+ mt6877
+
+Change-Id: I68f0a3bf6ace54f526985615633559b5702aae1f
+---
+ Android.bp                                    |   1 +
+ payload_consumer/firmware_sync.cc             | 371 ++++++++++++++++++
+ payload_consumer/firmware_sync.h              |  33 ++
+ payload_consumer/postinstall_runner_action.cc |  29 +-
+ 4 files changed, 430 insertions(+), 4 deletions(-)
+ create mode 100644 payload_consumer/firmware_sync.cc
+ create mode 100644 payload_consumer/firmware_sync.h
+
+diff --git a/Android.bp b/Android.bp
+index b8aa436..95436b0 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -286,6 +286,7 @@ cc_defaults {
+         "payload_consumer/xor_extent_writer.cc",
+         "payload_consumer/block_extent_writer.cc",
+         "payload_consumer/snapshot_extent_writer.cc",
++        "payload_consumer/firmware_sync.cc",
+         "payload_consumer/postinstall_runner_action.cc",
+         "payload_consumer/verified_source_fd.cc",
+         "payload_consumer/verity_writer_android.cc",
+diff --git a/payload_consumer/firmware_sync.cc b/payload_consumer/firmware_sync.cc
+new file mode 100644
+index 0000000..a78c2ae
+--- /dev/null
++++ b/payload_consumer/firmware_sync.cc
+@@ -0,0 +1,371 @@
++//
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++
++#include "update_engine/payload_consumer/firmware_sync.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/fs.h>
++#include <openssl/sha.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <vector>
++
++#include <base/logging.h>
++
++namespace chromeos_update_engine {
++namespace {
++
++constexpr size_t kChunkBytes = 1024 * 1024;
++constexpr size_t kPreloaderProbeBytes = 64 * 1024;
++constexpr const char* kByNameDir = "/dev/block/by-name";
++constexpr const char* kBlockDir = "/dev/block";
++
++// The 13 slot-specific firmware partitions outside AB_OTA_PARTITIONS.
++// Never includes preloader_*, misc, seccfg, nv*, protect*, proinfo, otp, waveform, or vcom.
++constexpr std::array<const char*, 13> kFirmwarePartitions = {
++    "lk",
++    "tee",
++    "gz",
++    "md1img",
++    "scp",
++    "sspm",
++    "spmfw",
++    "dpm",
++    "mcupm",
++    "pi_img",
++    "cam_vpu1",
++    "cam_vpu2",
++    "cam_vpu3",
++};
++
++struct UniqueFd {
++  int fd = -1;
++  explicit UniqueFd(int f = -1) : fd(f) {}
++  ~UniqueFd() {
++    if (fd >= 0) close(fd);
++  }
++  UniqueFd(const UniqueFd&) = delete;
++  UniqueFd& operator=(const UniqueFd&) = delete;
++  int get() const { return fd; }
++  bool valid() const { return fd >= 0; }
++};
++
++bool IsValidSlotSuffix(const std::string& s) {
++  return s == "_a" || s == "_b";
++}
++
++bool HasAnyNonZero(const uint8_t* data, size_t len) {
++  for (size_t i = 0; i < len; ++i) {
++    if (data[i] != 0) return true;
++  }
++  return false;
++}
++
++bool GetDeviceSize(int fd, uint64_t* size_out, std::string* err) {
++  uint64_t size = 0;
++  if (ioctl(fd, BLKGETSIZE64, &size) == 0) {
++    *size_out = size;
++    return true;
++  }
++  if (errno != ENOTTY && errno != EINVAL) {
++    *err = std::string("BLKGETSIZE64 failed: ") + strerror(errno);
++    return false;
++  }
++  struct stat st {};
++  if (fstat(fd, &st) != 0) {
++    *err = std::string("fstat failed: ") + strerror(errno);
++    return false;
++  }
++  if (st.st_size < 0) {
++    *err = "negative file size";
++    return false;
++  }
++  *size_out = static_cast<uint64_t>(st.st_size);
++  return true;
++}
++
++bool PreadExact(int fd, uint8_t* buf, size_t len, uint64_t offset, std::string* err) {
++  size_t done = 0;
++  while (done < len) {
++    ssize_t r = pread(fd, buf + done, len - done, static_cast<off_t>(offset + done));
++    if (r < 0) {
++      if (errno == EINTR) continue;
++      *err = std::string("pread failed: ") + strerror(errno);
++      return false;
++    }
++    if (r == 0) {
++      *err = "unexpected EOF during pread";
++      return false;
++    }
++    done += static_cast<size_t>(r);
++  }
++  return true;
++}
++
++bool PwriteExact(int fd, const uint8_t* buf, size_t len, uint64_t offset, std::string* err) {
++  size_t done = 0;
++  while (done < len) {
++    ssize_t w = pwrite(fd, buf + done, len - done, static_cast<off_t>(offset + done));
++    if (w < 0) {
++      if (errno == EINTR) continue;
++      *err = std::string("pwrite failed: ") + strerror(errno);
++      return false;
++    }
++    if (w == 0) {
++      *err = "zero-byte pwrite";
++      return false;
++    }
++    done += static_cast<size_t>(w);
++  }
++  return true;
++}
++
++std::string HexPrefix(const uint8_t digest[SHA256_DIGEST_LENGTH]) {
++  char buf[17];
++  for (int i = 0; i < 8; ++i) {
++    snprintf(buf + i * 2, 3, "%02x", digest[i]);
++  }
++  return std::string(buf, 16);
++}
++
++bool CheckPreloaderReadable(const std::string& dst_suffix, std::string* error_out) {
++  const std::string pl_by_name = std::string(kByNameDir) + "/preloader" + dst_suffix;
++  const std::string pl_raw =
++      std::string(kBlockDir) + (dst_suffix == "_a" ? "/sda" : "/sdb");
++
++  std::string chosen = pl_by_name;
++  UniqueFd fd(open(pl_by_name.c_str(), O_RDONLY | O_CLOEXEC));
++  if (!fd.valid() && errno == ENOENT) {
++    chosen = pl_raw;
++    fd.fd = open(pl_raw.c_str(), O_RDONLY | O_CLOEXEC);
++  }
++  if (!fd.valid()) {
++    *error_out = "cannot open target preloader " + chosen + ": " + strerror(errno);
++    return false;
++  }
++
++  uint64_t size = 0;
++  std::string io_err;
++  if (!GetDeviceSize(fd.get(), &size, &io_err)) {
++    *error_out = "preloader " + chosen + ": " + io_err;
++    return false;
++  }
++  if (size == 0) {
++    *error_out = "preloader " + chosen + " has zero size";
++    return false;
++  }
++
++  const size_t probe_len =
++      static_cast<size_t>(std::min<uint64_t>(size, kPreloaderProbeBytes));
++  std::vector<uint8_t> buf(probe_len);
++  if (!PreadExact(fd.get(), buf.data(), probe_len, 0, &io_err)) {
++    *error_out = "preloader " + chosen + ": " + io_err;
++    return false;
++  }
++  if (!HasAnyNonZero(buf.data(), probe_len)) {
++    *error_out = "target preloader " + chosen + " is blank";
++    return false;
++  }
++  return true;
++}
++
++bool SyncOnePartition(const char* name,
++                      const std::string& src_suffix,
++                      const std::string& dst_suffix,
++                      std::vector<uint8_t>& src_buf,
++                      std::vector<uint8_t>& dst_buf,
++                      const std::vector<uint8_t>& zero_buf,
++                      uint64_t* bytes_written_out,
++                      std::string* error_out) {
++  const std::string src_path = std::string(kByNameDir) + "/" + name + src_suffix;
++  const std::string dst_path = std::string(kByNameDir) + "/" + name + dst_suffix;
++
++  UniqueFd src_fd(open(src_path.c_str(), O_RDONLY | O_CLOEXEC));
++  if (!src_fd.valid()) {
++    *error_out = "open " + src_path + " failed: " + strerror(errno);
++    return false;
++  }
++  UniqueFd dst_fd(open(dst_path.c_str(), O_RDWR | O_CLOEXEC));
++  if (!dst_fd.valid()) {
++    *error_out = "open " + dst_path + " failed: " + strerror(errno);
++    return false;
++  }
++
++  uint64_t src_size = 0;
++  uint64_t dst_size = 0;
++  std::string io_err;
++  if (!GetDeviceSize(src_fd.get(), &src_size, &io_err)) {
++    *error_out = src_path + ": " + io_err;
++    return false;
++  }
++  if (!GetDeviceSize(dst_fd.get(), &dst_size, &io_err)) {
++    *error_out = dst_path + ": " + io_err;
++    return false;
++  }
++  if (src_size == 0 || dst_size == 0) {
++    *error_out = std::string(name) + ": zero partition size";
++    return false;
++  }
++
++  const uint64_t copy_len = std::min(src_size, dst_size);
++  SHA256_CTX src_ctx;
++  SHA256_Init(&src_ctx);
++
++  bool src_any_nonzero = false;
++  uint64_t written = 0;
++
++  for (uint64_t off = 0; off < copy_len;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
++    if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
++      *error_out = src_path + ": " + io_err;
++      return false;
++    }
++    SHA256_Update(&src_ctx, src_buf.data(), n);
++    if (!src_any_nonzero && HasAnyNonZero(src_buf.data(), n)) {
++      src_any_nonzero = true;
++    }
++    if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
++      *error_out = dst_path + ": " + io_err;
++      return false;
++    }
++    if (memcmp(src_buf.data(), dst_buf.data(), n) != 0) {
++      if (!PwriteExact(dst_fd.get(), src_buf.data(), n, off, &io_err)) {
++        *error_out = dst_path + ": " + io_err;
++        return false;
++      }
++      written += n;
++    }
++    off += n;
++  }
++
++  if (!src_any_nonzero) {
++    *error_out = "source " + std::string(name) + src_suffix + " is all zeros";
++    return false;
++  }
++
++  for (uint64_t off = copy_len; off < src_size;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, src_size - off));
++    if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
++      *error_out = src_path + " tail: " + io_err;
++      return false;
++    }
++    if (HasAnyNonZero(src_buf.data(), n)) {
++      *error_out = std::string(name) + src_suffix + " has non-zero data past dst size";
++      return false;
++    }
++    off += n;
++  }
++
++  for (uint64_t off = copy_len; off < dst_size;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, dst_size - off));
++    if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
++      *error_out = dst_path + " tail: " + io_err;
++      return false;
++    }
++    if (HasAnyNonZero(dst_buf.data(), n)) {
++      if (!PwriteExact(dst_fd.get(), zero_buf.data(), n, off, &io_err)) {
++        *error_out = dst_path + " tail zero: " + io_err;
++        return false;
++      }
++      written += n;
++    }
++    off += n;
++  }
++
++  if (written > 0 && fsync(dst_fd.get()) != 0) {
++    *error_out = dst_path + " fsync failed: " + strerror(errno);
++    return false;
++  }
++  (void)posix_fadvise(dst_fd.get(), 0, 0, POSIX_FADV_DONTNEED);
++
++  uint8_t src_digest[SHA256_DIGEST_LENGTH];
++  SHA256_Final(src_digest, &src_ctx);
++
++  SHA256_CTX dst_ctx;
++  SHA256_Init(&dst_ctx);
++  for (uint64_t off = 0; off < copy_len;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
++    if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
++      *error_out = dst_path + " verify: " + io_err;
++      return false;
++    }
++    SHA256_Update(&dst_ctx, dst_buf.data(), n);
++    off += n;
++  }
++  uint8_t dst_digest[SHA256_DIGEST_LENGTH];
++  SHA256_Final(dst_digest, &dst_ctx);
++
++  if (memcmp(src_digest, dst_digest, SHA256_DIGEST_LENGTH) != 0) {
++    *error_out = std::string(name) + dst_suffix + " SHA-256 verification failed";
++    return false;
++  }
++
++  *bytes_written_out = written;
++  LOG(INFO) << "FirmwareSync: " << name << src_suffix << "->" << dst_suffix
++            << " (" << src_size << "->" << dst_size << " B, wrote " << written
++            << " B, sha256=" << HexPrefix(dst_digest) << ")";
++  return true;
++}
++
++}  // namespace
++
++bool SyncInactiveSlotFirmware(const std::string& src_suffix,
++                              const std::string& dst_suffix,
++                              std::string* error_out) {
++  if (!IsValidSlotSuffix(src_suffix) || !IsValidSlotSuffix(dst_suffix) ||
++      src_suffix == dst_suffix) {
++    if (error_out) {
++      *error_out = "invalid slot pair: " + src_suffix + " -> " + dst_suffix;
++    }
++    return false;
++  }
++
++  std::string err;
++  if (!CheckPreloaderReadable(dst_suffix, &err)) {
++    if (error_out) *error_out = err;
++    return false;
++  }
++
++  std::vector<uint8_t> src_buf(kChunkBytes);
++  std::vector<uint8_t> dst_buf(kChunkBytes);
++  const std::vector<uint8_t> zero_buf(kChunkBytes, 0);
++
++  uint64_t total_written = 0;
++  for (const char* part : kFirmwarePartitions) {
++    uint64_t written = 0;
++    if (!SyncOnePartition(part, src_suffix, dst_suffix,
++                          src_buf, dst_buf, zero_buf, &written, &err)) {
++      if (error_out) *error_out = err;
++      return false;
++    }
++    total_written += written;
++  }
++
++  LOG(INFO) << "FirmwareSync: synced " << kFirmwarePartitions.size()
++            << " partitions (" << src_suffix << " -> " << dst_suffix
++            << ", wrote " << total_written << " B)";
++  return true;
++}
++
++}  // namespace chromeos_update_engine
+diff --git a/payload_consumer/firmware_sync.h b/payload_consumer/firmware_sync.h
+new file mode 100644
+index 0000000..ff1126e
+--- /dev/null
++++ b/payload_consumer/firmware_sync.h
+@@ -0,0 +1,33 @@
++//
++// Copyright (C) 2026 The LineageOS Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++//
++
++#ifndef UPDATE_ENGINE_PAYLOAD_CONSUMER_FIRMWARE_SYNC_H_
++#define UPDATE_ENGINE_PAYLOAD_CONSUMER_FIRMWARE_SYNC_H_
++
++#include <string>
++
++namespace chromeos_update_engine {
++
++// Mirrors all 13 slot-specific low-level firmware partitions on MT6877 from
++// |src_suffix| ("_a"/"_b") to |dst_suffix| ("_b"/"_a"), validates preloader
++// read-only, compares before writing, fsyncs, and verifies by read-back SHA-256.
++bool SyncInactiveSlotFirmware(const std::string& src_suffix,
++                              const std::string& dst_suffix,
++                              std::string* error_out);
++
++}  // namespace chromeos_update_engine
++
++#endif  // UPDATE_ENGINE_PAYLOAD_CONSUMER_FIRMWARE_SYNC_H_
+diff --git a/payload_consumer/postinstall_runner_action.cc b/payload_consumer/postinstall_runner_action.cc
+index 23f16e1..43a265f 100644
+--- a/payload_consumer/postinstall_runner_action.cc
++++ b/payload_consumer/postinstall_runner_action.cc
+@@ -39,6 +39,10 @@
+ #include "update_engine/common/platform_constants.h"
+ #include "update_engine/common/subprocess.h"
+ #include "update_engine/common/utils.h"
++#include "update_engine/payload_consumer/firmware_sync.h"
++#ifdef __ANDROID__
++#include <android-base/properties.h>
++#endif
+ 
+ namespace {
+ 
+@@ -533,11 +537,28 @@ void PostinstallRunnerAction::CompletePostinstall(ErrorCode error_code) {
+   };
+   if (error_code == ErrorCode::kSuccess) {
+     if (install_plan_.switch_slot_on_reboot) {
+-      if (!boot_control_->GetDynamicPartitionControl()->FinishUpdate(
+-              install_plan_.powerwash_required) ||
+-          !boot_control_->SetActiveBootSlot(install_plan_.target_slot)) {
++#ifdef __ANDROID__
++      if (android::base::GetProperty("ro.boot.hardware", "") == "mt6877") {
++        const BootControlInterface::Slot src_slot =
++            boot_control_->GetCurrentSlot();
++        const BootControlInterface::Slot dst_slot = install_plan_.target_slot;
++        const std::string src_suffix =
++            src_slot == 0 ? "_a" : (src_slot == 1 ? "_b" : "");
++        const std::string dst_suffix =
++            dst_slot == 0 ? "_a" : (dst_slot == 1 ? "_b" : "");
++        std::string fw_err;
++        if (!SyncInactiveSlotFirmware(src_suffix, dst_suffix, &fw_err)) {
++          LOG(ERROR) << "Firmware slot sync failed: " << fw_err;
++          error_code = ErrorCode::kPostinstallRunnerError;
++        }
++      }
++#endif
++      if (error_code == ErrorCode::kSuccess &&
++          (!boot_control_->GetDynamicPartitionControl()->FinishUpdate(
++               install_plan_.powerwash_required) ||
++           !boot_control_->SetActiveBootSlot(install_plan_.target_slot))) {
+         error_code = ErrorCode::kPostinstallRunnerError;
+-      } else {
++      } else if (error_code == ErrorCode::kSuccess) {
+         // Schedules warm reset on next reboot, ignores the error.
+         hardware_->SetWarmReset(true);
+         // Sets the vbmeta digest for the other slot to boot into.
+-- 
+2.43.0
+

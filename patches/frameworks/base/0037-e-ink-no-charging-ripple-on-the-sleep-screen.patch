@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sat, 5 Dec 2026 12:25:39 +0100
+Subject: [PATCH] e-ink: no charging ripple on the sleep screen
+
+Plugging in while asleep starts SystemUI's wired charging ripple, a
+full-screen TYPE_KEYGUARD_DIALOG window above the notification shade and
+so above the sleep screen. Asleep the display is off between minute
+ticks, but it comes on for 1.5-3 s whenever the sleep screen updates: at
+the minute tick, and when the notification icon row changes, which is
+what a USB plug-in does (the ADB notification goes and comes back).
+Every ripple frame in that window reaches the panel (10 commits instead
+of 1 in a tick, logged 2026-12-05).
+
+Up to 1.0.12 the sleep mode was Normal (0xb2, DU, black and white), and
+the ripple's light grey rings never showed. 1.1.0 made the sleep mode HD
+(0xb1, 16 greys; native 0033 NAT-05), and the rings show over the clock
+(webcam, 2026-12-05: visible in 0xb1, not in 0xb2, same frames).
+
+The sleep screen never animates: the ripple doesn't start while the
+phone is not interactive (asleep or dozing). Awake, it is as before.
+`cmd statusbar charging-ripple` goes through the same check.
+---
+ .../systemui/charging/WiredChargingRippleController.kt   | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/charging/WiredChargingRippleController.kt b/packages/SystemUI/src/com/android/systemui/charging/WiredChargingRippleController.kt
+index 718ef51a..d8a02387 100644
+--- a/packages/SystemUI/src/com/android/systemui/charging/WiredChargingRippleController.kt
++++ b/packages/SystemUI/src/com/android/systemui/charging/WiredChargingRippleController.kt
+@@ -19,6 +19,7 @@ package com.android.systemui.charging
+ import android.content.Context
+ import android.content.res.Configuration
+ import android.graphics.PixelFormat
++import android.os.PowerManager
+ import android.os.SystemProperties
+ import android.view.Surface
+ import android.view.View
+@@ -148,6 +149,14 @@ class WiredChargingRippleController @Inject constructor(
+     }
+ 
+     fun startRipple() {
++        // E-ink: nothing moves on the sleep screen. Plugging in while asleep starts the ripple
++        // whatever the display does; when the display is on for a sleep-screen update (a minute
++        // tick, or the notification icons changing as USB connects), its frames reach the panel,
++        // and in the sleep screen's HD mode (16 greys, since 1.1.0) its rings show over the
++        // clock. Asleep or dozing the phone is not interactive: no ripple then.
++        if (context.getSystemService(PowerManager::class.java)?.isInteractive == false) {
++            return
++        }
+         if (rippleView.rippleInProgress() || rippleView.parent != null) {
+             // Skip if ripple is still playing, or not playing but already added the parent
+             // (which might happen just before the animation starts or right after
+-- 
+2.50.1 (Apple Git-155)
+

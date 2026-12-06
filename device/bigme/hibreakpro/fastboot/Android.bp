@@ -1,0 +1,23 @@
+cc_library {
+    name: "android.hardware.fastboot@1.1-impl-hibreak",
+    recovery: true,
+    srcs: [
+        "Fastboot.cpp",
+        "FirmwareSync.cpp",
+    ],
+    relative_install_path: "hw",
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+    ],
+    shared_libs: [
+        "libbase",
+        "libcrypto",
+        "libhidlbase",
+        "libutils",
+        "libcutils",
+        "android.hardware.fastboot@1.0",
+        "android.hardware.fastboot@1.1",
+    ],
+}

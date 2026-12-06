@@ -1,0 +1,237 @@
+From 6fbefcd8a0eda78c2abcafeaa06aa00e9520e7db Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sat, 5 Dec 2026 19:42:59 +0100
+Subject: [PATCH] sf: e-ink: a DU after a manual GC16, so the next gesture
+ isn't late
+
+Issue 8 follow-up, queued for 1.1.1. The kernel runs the first FAST (A2)
+update after a GC16 ~400 ms late, however long after the GC16 it comes,
+and only that one; any update in between in another waveform, even a DU
+of the unchanged picture, avoids it (perfetto on 1.1.1-test1 = 1.1.0's
+e-ink code, 2026-12-05: nothing between the GC16 and a scroll 3/3 runs
+387-396 ms from the scroll's first commit to the kernel's clean_task;
+with EinkMotion's same-picture 0xb2 one-shot in between 3/3 runs 3-7 ms;
+no refresh 4-5 ms). After a manual refresh (side key, tile, e-ink
+settings, Key Mapper shortcut) the first gesture is that update: the app
+drawer froze for ~0.4 s and then jumped open (webcam: 1-2 steps instead
+of 5-6).
+
+- forceWatcherLoop: notices a GC16 one-shot (force_global_refresh_mode
+  4) when it is written, outside holds and sleep.
+- threadLoop: prime_ms later (debug.sf.eink_motion.prime_ms, default
+  700: after the composer's 120 ms window and the ~350-430 ms GC16
+  drive), the picture goes out once more as a 0xb2 one-shot with a
+  repaint (armSettleForce, as the settle after FAST), unless something
+  was drawn since (150 ms after the write on), a finger is down, a page
+  mode is set (Reading's HD greys), or the one-shot is not -1 (the
+  composer hasn't taken the GC16, or another one-shot is pending).
+- enterFast, armSettleForce and the holds cancel a pending one.
+---
+ .../DisplayHardware/EinkMotion.cpp            | 69 +++++++++++++++++++
+ .../DisplayHardware/EinkMotion.h              | 26 +++++++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 1145196..55b85b6 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -113,6 +113,7 @@ void EinkMotion::setRepaint(std::function<void()> repaint) {
+         std::thread([this] { sleepWatcherLoop(); }).detach(); // early wake on hibreak_sleep -> 0
+         std::thread([this] { signalWatcherLoop(kTouchProperty); }).detach();  // a finger lifted
+         std::thread([this] { signalWatcherLoop(kFingerProperty); }).detach(); // the sensor answered
++        std::thread([this] { forceWatcherLoop(); }).detach(); // a manual GC16 one-shot
+     }
+ }
+ 
+@@ -196,6 +197,7 @@ void EinkMotion::reloadTunables() {
+     // mode=b1 (GLR16) mid-GC16, producing transient vertical dither columns on the sleep screen.
+     c.antiFlickerQuiet =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.antiflicker_quiet_ms", 850));
++    c.prime = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.prime_ms", 700));
+     mConfig = c;
+ }
+ 
+@@ -235,6 +237,7 @@ bool EinkMotion::ownsMode(uint32_t written, uint32_t serial) {
+ }
+ 
+ void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
++    mPrimeAt = 0; // these frames are the first update after a GC16 one-shot
+     mBase = base;
+     mWritten = mConfig.fastMode;
+     writeMode(mWritten);
+@@ -254,6 +257,7 @@ void EinkMotion::releasePanel(std::unique_lock<std::mutex>& lock, bool repaint)
+ }
+ 
+ void EinkMotion::armSettleForce(uint32_t mode, nsecs_t now) {
++    mPrimeAt = 0; // this one-shot is an update after a GC16 one-shot
+     base::SetProperty(kForceModeProperty, std::to_string(mode));
+     mSettleSerial = forceSerial();
+     mSettleArmed = now;
+@@ -324,6 +328,7 @@ void EinkMotion::settleBars() {
+ 
+ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
+     // The composer presents the frames but leaves the panel alone until the thread lets it go.
++    mPrimeAt = 0; // the hold ends with its own one-shot
+     mTurnBase = turnBase;
+     // The mode the hold is for: someone else writing it meanwhile (another app came to the front)
+     // makes the release show that mode instead of this page mode.
+@@ -389,6 +394,7 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     if (!asleep && mForceArmed && mConfig.wakeMode == 0) {
+         base::SetProperty(kForceModeProperty, "-1");
+     }
++    mPrimeAt = 0; // the hold ends with its own one-shot
+     base::SetProperty(kDisableCommitProperty, "1");
+     mForceArmed = false;
+     // A settle one-shot of ours from up to 500 ms ago must not be cleared over this hold's own.
+@@ -474,6 +480,7 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+         mFast = false;
+     }
+     const bool extended = mFrozen;
++    mPrimeAt = 0; // the hold ends with its own one-shot
+     mStreak = 0;
+     mLastMotionFrame = 0;
+     base::SetProperty(kDisableCommitProperty, "1");
+@@ -536,6 +543,44 @@ void EinkMotion::signalWatcherLoop(const char* name) {
+     }
+ }
+ 
++void EinkMotion::forceWatcherLoop() {
++    // A manual refresh (HiBreakParts' Eink.fullRefresh: the side key, the tile, the e-ink
++    // settings, a Key Mapper shortcut) writes the GC16 one-shot and asks for a composite. Read at
++    // the write: the composer takes it (and resets it to -1) with whatever composite comes next.
++    const prop_info* pi = findWhenThere(kForceModeProperty);
++    uint32_t serial = __system_property_serial(pi);
++    while (true) {
++        uint32_t newSerial = serial;
++        __system_property_wait(pi, serial, &newSerial, nullptr);
++        serial = newSerial;
++        const uint32_t value = readUint(pi, 0xffffffffu);
++        if (value == 0xffffffffu || (value & 0xffffu) != 4u) continue;
++        std::lock_guard lock(mMutex);
++        reloadConfigIfChanged();
++        // Our own GC16s (the sleep screen) are written during holds, which end in a one-shot.
++        if (mConfig.prime <= 0 || mFrozen || mAsleep || mConfig.asleep) continue;
++        const nsecs_t now = systemTime();
++        mPrimeFrom = now;
++        mPrimeAt = now + mConfig.prime;
++        mCondition.notify_one();
++    }
++}
++
++bool EinkMotion::primeDue() {
++    if (mFrozen || mAsleep || mFast) return false;
++    // Drawn since the composer's 120 ms window after the one-shot (frames inside it go out with
++    // the GC16): that commit was the update after the GC16 already.
++    if (mLastContent > mPrimeFrom + ms2ns(150)) return false;
++    // A finger down: its frames come next (a DU one-shot would hold the first of them for the
++    // composer's 120 ms window).
++    if (touchDownNow()) return false;
++    // A page mode (Reading) shows 16 greys, which a DU would put through its two-level waveform;
++    // its pages and menus come with one-shots of their own.
++    if (isPageMode(readMode())) return false;
++    // The composer took the GC16 (it reset the property to -1), and nobody armed another one-shot.
++    return readUint(hotInfo(kHotForce, kForceModeProperty), 0) == 0xffffffffu;
++}
++
+ void EinkMotion::applySleepMode() {
+     // Asleep: the sleep screen's own mode (debug.sf.eink_sleep.mode, HD: no flash, and none of
+     // the composer's delayed cleans), not the mode the user chose for apps. With "Clear" (GC16)
+@@ -587,6 +632,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     const nsecs_t now = systemTime();
+     const nsecs_t prevComposite = mLastComposite;
+     mLastComposite = now;
++    if (damage > 0.f) mLastContent = now;
+     mBarsVisible = barsVisible;
+     if (!mConfig.sleep && mAsleep) {
+         if (mFrozen) {
+@@ -1009,6 +1055,29 @@ void EinkMotion::threadLoop() {
+             releasePanel(lock, /*repaint=*/true);
+             continue;
+         }
++        if (mPrimeAt != 0 && !mFast) {
++            // After a manual GC16: the same picture once in DU, so the next FAST update is not
++            // the kernel's first A2 after a GC16 (~400 ms late). See the class comment.
++            const nsecs_t now = systemTime();
++            if (now < mPrimeAt) {
++                mCondition.wait_for(lock, std::chrono::nanoseconds(mPrimeAt - now));
++                continue;
++            }
++            const nsecs_t from = mPrimeFrom;
++            const bool wanted = primeDue();
++            mPrimeAt = 0;
++            if (!wanted) continue;
++            armSettleForce(0xb2, now);
++            noteAntiFlickerMode(0xb2, now);
++            mLastFrame = 0; // the repaint must not count as motion
++            ALOGI("refresh: the picture again in DU %d ms after the GC16 one-shot",
++                  static_cast<int>(ns2ms(now - from)));
++            const auto repaint = mRepaint;
++            lock.unlock();
++            if (repaint) repaint();
++            lock.lock();
++            continue;
++        }
+         if (!mFast) {
+             mCondition.wait(lock);
+             continue;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 45030de..488f65e 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -50,6 +50,15 @@ namespace android {
+ // sensor (vendor.xrz.hibreak_finger, the time of the last finger acquire, 0 after the result)
+ // keeps the wake hold until the sensor has answered, so a fingerprint unlock from the sleep
+ // screen goes straight to home instead of showing the lock screen for a moment.
++//
++// Manual refresh (the side key, the tile, the e-ink settings, a Key Mapper shortcut: a GC16
++// one-shot, vendor.xrz.force_global_refresh_mode 4): the kernel runs the first FAST (A2) update
++// after a GC16 ~400 ms late, however long after the GC16 it comes, and only that one; one
++// update in another waveform in between (a DU, even of the unchanged picture) avoids it
++// (perfetto, 2026-12-05). The first gesture after a refresh lost its first ~0.4 s (the app
++// drawer froze, then jumped open). So once the GC16 has been driven, the same picture goes out
++// once more as a DU one-shot, unless something was drawn meanwhile (that update already came
++// after the GC16).
+ class EinkMotion {
+ public:
+     // debug.sf.eink_motion, read once.
+@@ -161,6 +170,13 @@ private:
+         bool screenRelease = true;
+         nsecs_t screenQuiet = 0;
+         nsecs_t antiFlickerQuiet = 0;
++
++        // After a GC16 one-shot written outside a hold (a manual refresh), the unchanged picture
++        // goes out once in DU this long after the one-shot was written
++        // (debug.sf.eink_motion.prime_ms, default 700; 0 = never): after the composer's 120 ms
++        // window and the GC16's ~350-430 ms drive. A DU that collides with the GC16 still being
++        // driven changes no pixel and the kernel drops it.
++        nsecs_t prime = 0;
+     };
+ 
+     void reloadConfigIfChanged();
+@@ -196,6 +212,12 @@ private:
+     // finger lifted from the still screen or the fingerprint sensor's answer write no composite,
+     // and the thread used to look for them every 100 ms and 40 ms.
+     void signalWatcherLoop(const char* name);
++    // Notices a GC16 one-shot (vendor.xrz.force_global_refresh_mode 4) when it is written: the
++    // composer takes it with the next composite, which may come before ours.
++    void forceWatcherLoop();
++    // The DU after a manual GC16 (Config::prime) is still wanted now: nothing was drawn since,
++    // no finger, no hold, not a page mode, and no other one-shot pending.
++    bool primeDue();
+     void onSleepChange(nsecs_t now);
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
+     void releaseWithSleepScreen(nsecs_t now);
+@@ -282,6 +304,10 @@ private:
+     bool mBarsActive = false;     // the property holds barsMode in place of the page mode
+     uint32_t mBarsBase = 0;       // the page mode it stands in for
+     bool mTurnToBars = false;     // the status bar came up during a held page turn
++
++    nsecs_t mLastContent = 0;     // the last composite with a new buffer (damage > 0)
++    nsecs_t mPrimeFrom = 0;       // when a manual GC16 one-shot was written
++    nsecs_t mPrimeAt = 0;         // when its DU is due, 0 = none pending
+ };
+ 
+ } // namespace android
+-- 
+2.50.1 (Apple Git-155)
+

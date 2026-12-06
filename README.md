@@ -13,7 +13,7 @@ Clean Android without Bigme's bloatware and questionable software, with a custom
 - Two e-ink profiles: **Default** for everyday use and **Reading** for books. E-reader apps switch to Reading automatically.
 - Front light with warmth and auto-brightness, sleep screen (clock, optional weather, next calendar event), Quick Settings tiles, and remappable side keys (by default: refresh the screen, ring/vibrate).
 
-Building and maintaining this ROM takes a lot of time, cloud build servers and AI tokens. If you find it useful, consider [chipping in on Ko-fi](https://ko-fi.com/eckelhesten).
+Building and maintaining this ROM takes a lot of time, cloud build servers and AI tokens (around €200 out of pocket so far). If you find it useful, consider [chipping in on Ko-fi](https://ko-fi.com/eckelhesten).
 
 *Disclaimer: Flash at your own risk. Installing this wipes your phone. I am not responsible if you brick your device or if it causes thermonuclear war.*
 
@@ -94,7 +94,7 @@ The device tree and HiBreakParts are in `device/bigme/hibreakpro`, LineageOS pat
 
 ## Support the Project
 
-Building and maintaining this ROM takes a lot of cloud build server time and AI tokens (around €150 out of pocket so far). If you find it useful, consider chipping in on Ko-fi:
+Building and maintaining this ROM takes a lot of cloud build server time and AI tokens (around €200 out of pocket so far). If you find it useful, consider chipping in on Ko-fi:
 
 <a href="https://ko-fi.com/eckelhesten"><img src="https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Support on Ko-fi" height="24"></a>
 

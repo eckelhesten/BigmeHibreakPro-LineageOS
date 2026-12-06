@@ -3,6 +3,7 @@
 [![Latest release](https://img.shields.io/github/v/release/eckelhesten/BigmeHibreakPro-LineageOS?label=release)](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/eckelhesten/BigmeHibreakPro-LineageOS/total)](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases)
 [![License](https://img.shields.io/github/license/eckelhesten/BigmeHibreakPro-LineageOS)](LICENSE)
+[![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/eckelhesten)
 
 **LineageOS 23.2 (Android 16)** for the black-and-white **Bigme HiBreak Pro** (`B651`).
 

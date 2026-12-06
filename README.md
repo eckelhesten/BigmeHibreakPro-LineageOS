@@ -13,6 +13,8 @@ Clean Android without Bigme's bloatware and questionable software, with a custom
 - Two e-ink profiles: **Default** for everyday use and **Reading** for books. E-reader apps switch to Reading automatically.
 - Front light with warmth and auto-brightness, sleep screen (clock, optional weather, next calendar event), Quick Settings tiles, and remappable side keys (by default: refresh the screen, ring/vibrate).
 
+Building and maintaining this ROM takes a lot of time, cloud build servers and AI tokens. If you find it useful, consider [chipping in on Ko-fi](https://ko-fi.com/eckelhesten).
+
 *Disclaimer: Flash at your own risk. Installing this wipes your phone. I am not responsible if you brick your device or if it causes thermonuclear war.*
 
 ## Flavours

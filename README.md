@@ -29,7 +29,7 @@ Switching flavours later requires a wipe.
 
 ### Requirements
 
-- Black-and-white EEA HiBreak Pro (`B651`), on any stock firmware version: the install package brings its own vendor image, the one from `Bigme_HiBreak_EEA_V1.0_20260312`. Other regions (NO_EEA, CN) and the Color model are not supported yet (the flash script checks this before touching anything).
+- A black-and-white Bigme HiBreak Pro (not the Color model), on any software version. The flash script checks your phone before it changes anything and stops if it isn't supported.
 - [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) (`adb` and `fastboot`) and a good USB cable plugged straight into a rear port. Avoid hubs and front panel ports.
 - **Back up everything.** Unlocking and flashing both wipe the phone. If you want a way back to stock later, dump your partitions first with [mtkclient](https://github.com/bkerler/mtkclient).
 

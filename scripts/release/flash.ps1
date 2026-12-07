@@ -1,8 +1,8 @@
-﻿# First install (or no-wipe -Upgrade) of LineageOS for Bigme Hibreak Pro (B/W EEA).
-# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
-# firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
-# image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
-# phone's own stock version doesn't matter.
+﻿# First install (or no-wipe -Upgrade) of LineageOS for Bigme Hibreak Pro (B/W, EEA or NO_EEA).
+# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA or
+# NO_EEA firmware version (slot A or slot B; also works when switching LineageOS flavours). The
+# vendor image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on),
+# so the phone's own stock version and region don't matter.
 #
 # Run from PowerShell in this folder:
 #   powershell -ExecutionPolicy Bypass -File .\flash.ps1            (clean install, WIPES THE PHONE)
@@ -18,8 +18,12 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
-# Product names from ro.vendor.build.fingerprint (Bigme/<product>/...) this package installs on.
-$SupportedProducts = @("HiBreak_EEA")
+# Stock firmware names its Bigme project in ro.build.versionCode: these are the black-and-white
+# HiBreak Pro projects this package installs on (any version). Not CN: never checked.
+$SupportedProjects = @("B651 EEA_M1", "B651 EEA_M2", "B651 NO_EEA_M1", "B651 NO_EEA_M2")
+# Without a versionCode (LineageOS, which runs our EEA vendor on every phone, or old stock EEA
+# firmware) the product in ro.vendor.build.fingerprint (Bigme/<product>/...) must be this one.
+$VendorProduct = "HiBreak_EEA"
 $script:Flashing = $false
 
 function Write-Step([string]$Message) {
@@ -157,6 +161,9 @@ function Assert-OneDevice {
 }
 
 function Wait-FastbootMode([string]$WantUserspace) {
+    # Neither LK fastboot nor our recovery's fastbootd draws on the e-ink panel.
+    Write-Host "Waiting for the phone. Its screen doesn't change in fastboot mode (it keeps the last"
+    Write-Host "image, e.g. the Bigme logo): that is normal. Don't restart the phone."
     for ($i = 0; $i -lt 60; $i++) {
         if (Get-FastbootConnected) {
             if ((Get-FastbootUserspace) -eq $WantUserspace) {
@@ -260,12 +267,22 @@ try {
             Fail "Unexpected serial '$serial': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models."
         }
 
-        # Stock or LineageOS, the vendor fingerprint names the region: Bigme/<product>/...
+        # Stock firmware names its project and region (EEA / NO_EEA) in ro.build.versionCode.
+        $vcode = Get-AdbProp "ro.build.versionCode"
         $vfp = Get-AdbProp "ro.vendor.build.fingerprint"
         $parts = $vfp.Split("/")
         $product = if ($parts.Length -ge 2) { $parts[1] } else { "" }
-        if ($SupportedProducts -notcontains $product) {
-            Fail "Unexpected firmware '$vfp': this ROM supports the $($SupportedProducts -join ', ') firmware of the black-and-white HiBreak Pro (any version), not '$product'."
+        $supportedText = "this ROM supports the black-and-white HiBreak Pro with EEA or NO_EEA firmware ($($SupportedProjects -join ', ')), any version"
+        if ($vcode -ne "") {
+            if ($SupportedProjects -cnotcontains $vcode) {
+                Fail "Unexpected firmware '$vcode' ($vfp): $supportedText."
+            }
+            $region = $vcode
+        } else {
+            if ($product -cne $VendorProduct) {
+                Fail "Unexpected firmware '$vfp': $supportedText."
+            }
+            $region = $product
         }
         $build = Get-AdbProp "ro.build.display.id"
 
@@ -288,9 +305,9 @@ try {
             if ($runningFlavor -ne $pkgFlavor) {
                 Fail "-Upgrade cannot switch flavours (phone is '$runningFlavor', package is '$pkgFlavor'). Switching flavours without wiping corrupts app data; run without -Upgrade for a clean install."
             }
-            Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build, flavour $runningFlavor), unlocked, slot $slot"
+            Write-Host "phone ready over adb: Bigme HiBreak Pro $region ($build, flavour $runningFlavor), unlocked, slot $slot"
         } else {
-            Write-Host "phone ready over adb: Bigme HiBreak Pro $product ($build), unlocked, slot $slot"
+            Write-Host "phone ready over adb: Bigme HiBreak Pro $region ($build), unlocked, slot $slot"
         }
     } else {
         # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
@@ -324,13 +341,13 @@ try {
         }
         Write-Host "phone detected in $mode mode (serial $serial), unlocked, slot $slot"
         Write-Host ""
-        Write-Host "WARNING: Firmware region ($($SupportedProducts -join ', ')) cannot be verified in fastboot mode." -ForegroundColor Yellow
-        Write-Host "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA." -ForegroundColor Yellow
+        Write-Host "WARNING: The firmware region cannot be verified in fastboot mode. Only continue if this" -ForegroundColor Yellow
+        Write-Host "is a black-and-white HiBreak Pro (B651) with EEA or NO_EEA firmware, NOT a CN phone." -ForegroundColor Yellow
         if ($Upgrade) {
             Write-Host "WARNING: Installed flavour cannot be verified in fastboot mode; only continue if the phone already runs $pkgFlavor." -ForegroundColor Yellow
         }
-        $regionAnswer = Read-Host "Type EEA to confirm this is an EEA HiBreak Pro"
-        if ($regionAnswer -cne "EEA") {
+        $regionAnswer = Read-Host "Type EEA or NO_EEA to confirm which HiBreak Pro this is"
+        if ($regionAnswer -cne "EEA" -and $regionAnswer -cne "NO_EEA") {
             Fail "Cancelled."
         }
     }
@@ -435,8 +452,10 @@ try {
         Write-Host "========================================================================" -ForegroundColor Yellow
         Write-Host "FLASHING STOPPED PARTWAY THROUGH - DO NOT REBOOT THE PHONE!" -ForegroundColor Yellow
         Write-Host "Rebooting with half-flashed partitions can trigger a dm-verity bootloop." -ForegroundColor Yellow
-        Write-Host "Leave the phone in fastboot mode, check/swap your USB cable (use a rear" -ForegroundColor Yellow
-        Write-Host "port directly on the computer, not a hub), and re-run flash.ps1 to" -ForegroundColor Yellow
+        $resume = if ($Upgrade) { ".\flash.ps1 -Upgrade" } else { ".\flash.ps1" }
+        Write-Host "Leave the phone in fastboot mode (the screen keeps showing the last" -ForegroundColor Yellow
+        Write-Host "image, that is normal), check/swap your USB cable (use a rear port" -ForegroundColor Yellow
+        Write-Host "directly on the computer, not a hub), and re-run $resume to" -ForegroundColor Yellow
         Write-Host "resume safely." -ForegroundColor Yellow
         Write-Host "========================================================================" -ForegroundColor Yellow
     }

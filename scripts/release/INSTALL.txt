@@ -10,9 +10,9 @@ Before you start:
      and confirm with Volume Up. This wipes the phone too.
   2. Set Android up again (skip everything), turn on USB debugging, and connect the phone
      using a known-good USB cable directly to a rear port on your computer (avoid hubs/front ports).
-  3. The phone must be the black-and-white EEA HiBreak Pro (B651) on any stock firmware version
-     (either slot A or slot B works). The package brings its own vendor image, the stock one
-     from Bigme_HiBreak_EEA_V1.0_20260312.
+  3. The phone must be the black-and-white HiBreak Pro (B651) with EEA or NO_EEA firmware, on any
+     stock firmware version (either slot A or slot B works). Not CN phones, not the Color model.
+     The package brings its own vendor image, the stock one from Bigme_HiBreak_EEA_V1.0_20260312.
   4. Install the official Google Android Platform Tools (adb, fastboot, mke2fs):
        https://developer.android.com/tools/releases/platform-tools
      (Linux distro packages sometimes omit mke2fs, which breaks `fastboot -w` / `format:ext4`.)
@@ -44,7 +44,9 @@ Install by hand (if you prefer not to use the scripts):
   First verify the images and phone over adb:
     - Check SHA256SUMS (`sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`).
     - `adb shell getprop ro.serialno` must start with `B651` (black-and-white HiBreak Pro).
-    - `adb shell getprop ro.vendor.build.fingerprint` must contain `HiBreak_EEA`.
+    - On stock, `adb shell getprop ro.build.versionCode` must be `B651 EEA_M1`, `B651 EEA_M2`,
+      `B651 NO_EEA_M1` or `B651 NO_EEA_M2`. On LineageOS it is empty: then `adb shell getprop
+      ro.vendor.build.fingerprint` must contain `HiBreak_EEA`.
     - `adb shell getprop ro.boot.slot_suffix` prints `_a` or `_b` — strip the leading `_`
       (e.g. `_a` -> `a`, `_b` -> `b`) and use that as `<slot>` below (`boot_a`, NOT `boot__a`).
     - NEVER run `fastboot --set-active` and NEVER run `fastboot flashing lock`.

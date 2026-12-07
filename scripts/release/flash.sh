@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# First install (or no-wipe --upgrade) of LineageOS for the Bigme HiBreak Pro (B/W EEA).
-# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA
-# firmware version (slot A or slot B; also works when switching LineageOS flavours). The vendor
-# image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on), so the
-# phone's own stock version doesn't matter.
+# First install (or no-wipe --upgrade) of LineageOS for the Bigme HiBreak Pro (B/W, EEA or NO_EEA).
+# Needs: adb and fastboot (Android platform tools), the bootloader unlocked, and any stock EEA or
+# NO_EEA firmware version (slot A or slot B; also works when switching LineageOS flavours). The
+# vendor image is flashed too (stock Bigme_HiBreak_EEA_V1.0_20260312, the one the ROM is built on),
+# so the phone's own stock version and region don't matter.
 #
 # Usage:
 #   bash flash.sh            Clean install (WIPES THE PHONE)
@@ -15,8 +15,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Product names from ro.vendor.build.fingerprint (Bigme/<product>/...) this package installs on.
-SUPPORTED_PRODUCTS="HiBreak_EEA"
+# Stock firmware names its Bigme project in ro.build.versionCode: these are the black-and-white
+# HiBreak Pro projects this package installs on (any version). Not CN: never checked.
+SUPPORTED_PROJECTS="B651 EEA_M1|B651 EEA_M2|B651 NO_EEA_M1|B651 NO_EEA_M2"
+# Without a versionCode (LineageOS, which runs our EEA vendor on every phone, or old stock EEA
+# firmware) the product in ro.vendor.build.fingerprint (Bigme/<product>/...) must be this one.
+VENDOR_PRODUCT="HiBreak_EEA"
 FLASHING=0
 UPGRADE=0
 
@@ -37,13 +41,16 @@ done
 on_exit() {
   local rc=$?
   if [ "$rc" -ne 0 ] && [ "$FLASHING" = 1 ]; then
-    cat >&2 <<'WARN'
+    local resume="bash flash.sh"
+    [ "$UPGRADE" = 1 ] && resume="bash flash.sh --upgrade"
+    cat >&2 <<WARN
 
 ========================================================================
 FLASHING STOPPED PARTWAY THROUGH - DO NOT REBOOT THE PHONE!
 Rebooting with half-flashed partitions can trigger a dm-verity bootloop.
-Leave the phone in fastboot mode, check/swap your USB cable (use a rear
-port directly on the computer, not a hub), and run `bash flash.sh` again
+Leave the phone in fastboot mode (the screen keeps showing the last
+image, that is normal), check/swap your USB cable (use a rear port
+directly on the computer, not a hub), and run \`${resume}\` again
 to resume safely.
 ========================================================================
 WARN
@@ -80,7 +87,8 @@ fb_var() {
 }
 
 fb_connected() {
-  fastboot devices 2>/dev/null | tr -d '\r' | grep -q .
+  # No grep -q in a pipe: under pipefail its early exit can fail the pipeline (SIGPIPE).
+  [ -n "$(fastboot devices 2>/dev/null | tr -d '\r[:space:]' || true)" ]
 }
 
 # Exactly one phone, over adb and fastboot together: with two, every command could go to either.
@@ -112,6 +120,9 @@ fb_slot() {
 
 wait_fastboot_mode() {
   local want=$1 i
+  # Neither LK fastboot nor our recovery's fastbootd draws on the e-ink panel.
+  echo "Waiting for the phone. Its screen doesn't change in fastboot mode (it keeps the last"
+  echo "image, e.g. the Bigme logo): that is normal. Don't restart the phone."
   for i in $(seq 1 60); do
     if fb_connected; then
       if [ "$(fb_userspace)" = "$want" ]; then
@@ -176,13 +187,20 @@ if [ "$mode" = adb ]; then
     *) die "unexpected serial '${serial}': this ROM is for the black-and-white HiBreak Pro (B651), not the Color or other models" ;;
   esac
 
-  # Stock or LineageOS, the vendor fingerprint names the region: Bigme/<product>/...
+  # Stock firmware names its project and region (EEA / NO_EEA) in ro.build.versionCode.
+  vcode=$(adb shell getprop ro.build.versionCode </dev/null | tr -d '\r')
   vfp=$(adb shell getprop ro.vendor.build.fingerprint </dev/null | tr -d '\r')
   product=$(printf '%s' "$vfp" | cut -d/ -f2)
-  case " $SUPPORTED_PRODUCTS " in
-    *" $product "*) ;;
-    *) die "unexpected firmware '${vfp}': this ROM supports the ${SUPPORTED_PRODUCTS} firmware of the black-and-white HiBreak Pro (any version), not '${product}'" ;;
-  esac
+  if [ -n "$vcode" ]; then
+    case "|$SUPPORTED_PROJECTS|" in
+      *"|$vcode|"*) ;;
+      *) die "unexpected firmware '${vcode}' (${vfp}): this ROM supports the black-and-white HiBreak Pro with EEA or NO_EEA firmware (${SUPPORTED_PROJECTS//|/, }), any version" ;;
+    esac
+    region=$vcode
+  else
+    [ "$product" = "$VENDOR_PRODUCT" ] || die "unexpected firmware '${vfp}': this ROM supports the black-and-white HiBreak Pro with EEA or NO_EEA firmware (${SUPPORTED_PROJECTS//|/, }), any version"
+    region=$product
+  fi
   build=$(adb shell getprop ro.build.display.id </dev/null | tr -d '\r')
 
   locked=$(adb shell getprop ro.boot.flash.locked </dev/null | tr -d '\r')
@@ -204,9 +222,9 @@ if [ "$mode" = adb ]; then
     if [ "$running_flavor" != "$pkg_flavor" ]; then
       die "--upgrade cannot switch flavours (phone is '${running_flavor}', package is '${pkg_flavor}'). Switching flavours without wiping corrupts app data; run without --upgrade for a clean install"
     fi
-    echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}, flavour ${running_flavor}), unlocked, slot ${slot}"
+    echo "phone ready over adb: Bigme HiBreak Pro ${region} (${build}, flavour ${running_flavor}), unlocked, slot ${slot}"
   else
-    echo "phone ready over adb: Bigme HiBreak Pro ${product} (${build}), unlocked, slot ${slot}"
+    echo "phone ready over adb: Bigme HiBreak Pro ${region} (${build}), unlocked, slot ${slot}"
   fi
 else
   # Verify model serial even when started/resumed from fastboot (prevents flashing wrong model).
@@ -238,13 +256,16 @@ else
   esac
   echo "phone detected in ${mode} mode (serial ${serial}), unlocked, slot ${slot}"
   echo
-  echo "WARNING: Firmware region (${SUPPORTED_PRODUCTS}) cannot be verified in fastboot mode."
-  echo "Only continue if this is a black-and-white EEA HiBreak Pro (B651), NOT CN or NO_EEA."
+  echo "WARNING: The firmware region cannot be verified in fastboot mode. Only continue if this"
+  echo "is a black-and-white HiBreak Pro (B651) with EEA or NO_EEA firmware, NOT a CN phone."
   if [ "$UPGRADE" = 1 ]; then
     echo "WARNING: Installed flavour cannot be verified in fastboot mode; only continue if the phone already runs ${pkg_flavor}."
   fi
-  read -r -p "Type EEA to confirm this is an EEA HiBreak Pro: " region_answer
-  [ "$region_answer" = EEA ] || die "cancelled"
+  read -r -p "Type EEA or NO_EEA to confirm which HiBreak Pro this is: " region_answer
+  case "$region_answer" in
+    EEA|NO_EEA) ;;
+    *) die "cancelled" ;;
+  esac
 fi
 
 echo

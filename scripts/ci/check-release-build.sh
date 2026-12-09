@@ -69,6 +69,11 @@ verify_pkg() { # pkg result-file: line 1 the note (or empty), then the signers' 
       && out=$("$J" -jar "$A" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
     # Upstream MindTheGapps ships this API 23 APK with its v2 block stripped; its v1 Google signature is intact.
     note="apk with stripped v2 signature (expected MindTheGapps upstream): $(basename "$pkg")"
+  elif [[ $pkg == */product/priv-app/GmsCore/GmsCore.apk ]] \
+      && out=$("$J" -jar "$A" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
+    # microG's GmsCore: the build stored its JNI libraries uncompressed (fetch-microg.sh), which
+    # drops the v2 block; v1 must verify in full, and Android takes v1 below targetSdk 30.
+    note="apk with v1 signature only (microG GmsCore, JNI libraries uncompressed): $(basename "$pkg")"
   else
     out=""
   fi

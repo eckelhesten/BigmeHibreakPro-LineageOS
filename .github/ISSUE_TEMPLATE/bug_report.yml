@@ -6,7 +6,8 @@ body:
     attributes:
       value: |
         Thanks for taking the time to report this. Please check the [open issues](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/issues) first, and make sure you are on the [latest release](https://github.com/eckelhesten/BigmeHibreakPro-LineageOS/releases/latest).
-        Calls, VoLTE or Wi-Fi calling? Use the **Carrier report** template instead.
+        Calls, VoLTE or Wi-Fi calling? Use the **Carrier report** template instead. An app crashes or misbehaves? Use the **App problem** template.
+        If details are missing, the issue gets the **needs-info** label and closes by itself after 14 days without a reply from you.
   - type: input
     id: version
     attributes:
@@ -65,7 +66,8 @@ body:
     attributes:
       label: Logs
       description: |
-        Turn on USB debugging, reproduce the problem, then run `adb logcat -d > logcat.txt` and attach the file (drag it into this box).
+        Turn on USB debugging, run `adb logcat -c`, reproduce the problem, then run `adb logcat -d > logcat.txt` and attach the whole file (drag it into this box).
+        Don't filter it to errors: the reason is usually on the lines around the problem.
         Logs can contain phone numbers, account names and IMEIs: look through them and mask anything private before posting.
   - type: textarea
     id: extra

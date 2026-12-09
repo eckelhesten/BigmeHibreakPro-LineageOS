@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Wed, 9 Dec 2026 09:18:50 +0100
+Subject: [PATCH] sf: e-ink: wake from the Polaroid sleep screen with a clean
+ GC16
+
+Waking up and unlocking show the first picture as a non-flashing DU
+(0xb2): fine over the clock sleep screen, which is white, but a DU
+can't clear the Polaroid's photo. Its greys stayed as a ghost behind
+the lock screen and the home screen until something redrew them.
+
+After the Polaroid sleep screen, the first wake or unlock picture is a
+GC16 one-shot instead (debug.sf.eink_sleep.wake_mode_photo, 4; 0 = the
+usual wake mode), once: later unlocks are DU again. A wake into a
+reader's page keeps its FAST hold and the page's own settle. While
+asleep the composer's last mode is HD (0xb1), so the GC16 is committed
+at once, not through the composer's delayed clean.
+
+Measured on the panel with the webcam (2026-12-09): a DU wake from the
+photo left it clearly visible behind the home screen; a GC16 wake
+(commit mode=4, no "trigger clean delay") left none.
+
+The GC16 made the next swipe (the app drawer pulled up after unlocking)
+the kernel's first A2 update after a GC16, which starts ~390 ms late
+(lessons-learned, native 0041). Measured with scripts/dev/wake-lag.sh:
+388 ms from the swipe's first submit to the kernel's first panel frame
+after a GC16 wake, 2 ms after a DU wake. So a GC16 wake or unlock is
+followed by the same unchanged-picture DU as a manual GC16
+(debug.sf.eink_motion.prime_ms after the release, unless something was
+drawn since, a finger is down or a page mode is set).
+---
+ .../surfaceflinger/DisplayHardware/EinkMotion.cpp | 15 ++++++++++++++-
+ .../surfaceflinger/DisplayHardware/EinkMotion.h   |  5 +++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index bbec322..794c27f 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -171,6 +171,7 @@ void EinkMotion::reloadTunables() {
+     c.sleepClean = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.clean", 4);
+     c.sleepCleanPhoto = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.clean_photo", 0xb1);
+     c.sleepPhoto = base::GetProperty("persist.vendor.xrz.hibreak_sleep_style", "") == "polaroid";
++    c.wakeModePhoto = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.wake_mode_photo", 4);
+     c.sleepQuiet = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.quiet_ms", 120));
+     // At least 600 ms: right after going to sleep the composer re-commits the last frame in its
+     // own mode once commits are allowed again, before the one-shot (300-360 ms: a normal update
+@@ -359,7 +360,8 @@ bool EinkMotion::wakeIntoPage() {
+ 
+ uint32_t EinkMotion::holdShow() {
+     if (mFreezeForSleep) return mConfig.sleepPhoto ? mConfig.sleepCleanPhoto : mConfig.sleepClean;
+-    return wakeIntoPage() ? mConfig.fastMode : mConfig.wakeMode;
++    if (wakeIntoPage()) return mConfig.fastMode; // the page's settle cleans it
++    return mPhotoOnPanel && mConfig.wakeModePhoto != 0 ? mConfig.wakeModePhoto : mConfig.wakeMode;
+ }
+ 
+ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+@@ -433,6 +435,7 @@ void EinkMotion::releaseWithSleepScreen(nsecs_t now) {
+     base::SetProperty(kDisableCommitProperty, "0");
+     ALOGI("asleep: panel released after %d ms, in the first frame with the sleep screen",
+           static_cast<int>(ns2ms(now - mFreezeStart)));
++    mPhotoOnPanel = mConfig.sleepPhoto;
+     mFrozen = false;
+     mFreezeForSleep = false;
+     mFreezeForUnlock = false;
+@@ -1044,7 +1047,17 @@ void EinkMotion::threadLoop() {
+                   intoPage ? ", into the page: fast, then the page" : "");
+             if (!mFreezeForSleep) {
+                 noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
++                // A wake or unlock shown in GC16 (after the Polaroid sleep screen): the same DU
++                // as after a manual GC16, or the next swipe would be the kernel's first A2 after
++                // a GC16 and start ~390 ms late (measured, scripts/dev/wake-lag.sh).
++                if ((mArmedShow & 0xffffu) == 4u && mConfig.prime > 0) {
++                    mPrimeFrom = now;
++                    mPrimeAt = now + mConfig.prime;
++                }
+             }
++            // The wake or unlock picture went out (a GC16 over the photo, or the page's
++            // settle): later unlocks show over a clean panel. Asleep: whether it is the photo.
++            mPhotoOnPanel = mFreezeForSleep && mConfig.sleepPhoto;
+             mFrozen = false;
+             mFreezeForSleep = false;
+             mFreezeForUnlock = false;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 50be9f2..d229e13 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -149,6 +149,10 @@ private:
+         // came 1-bit and changed to greys at the first minute tick).
+         uint32_t sleepCleanPhoto = 0xb1;
+         bool sleepPhoto = false;
++        // .wake_mode_photo: the first picture waking up or unlocking after the Polaroid sleep
++        // screen. The wake's non-flashing DU can't clear a photo's greys (its ghost stayed on the
++        // lock and home screens), so a clean GC16 instead, once.
++        uint32_t wakeModePhoto = 4;
+         nsecs_t armDelay = 0;       // .arm_ms: when the one-shot is armed during the hold
+         uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
+         // .page_wake: waking up into a reader's full-screen page (a page mode, no status bar) is
+@@ -281,6 +285,7 @@ private:
+     bool mAsleep = false;         // the last vendor.xrz.hibreak_sleep acted on
+     bool mFrozen = false;         // the composer's panel updates are held back
+     bool mFreezeForSleep = false; // the freeze is for going to sleep (not for waking up)
++    bool mPhotoOnPanel = false;   // the Polaroid sleep screen is on the panel: clean on wake
+     bool mFreezeForTurn = false;  // the freeze holds a short animation in a page mode (a page turn)
+     bool mFreezeForUnlock = false; // the freeze holds the keyguard going away
+     bool mFingerHeld = false;     // the wake hold waited for the fingerprint sensor
+-- 
+2.50.1 (Apple Git-155)
+

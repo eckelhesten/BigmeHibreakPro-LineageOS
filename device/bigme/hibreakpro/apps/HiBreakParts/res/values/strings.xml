@@ -24,6 +24,20 @@
     <string name="cat_sleep">Sleep screen</string>
     <string name="sleep_title">Weather and calendar</string>
     <string name="sleep_summary">Shown at the bottom of the screen while the phone sleeps</string>
+    <string name="sleep_style">Style</string>
+    <string name="sleep_style_clock">Clock</string>
+    <string name="sleep_style_polaroid">Polaroid</string>
+    <string name="sleep_photo">Photo</string>
+    <string name="sleep_photo_choose">Choose a photo</string>
+    <string name="sleep_photo_change">Tap to choose another photo</string>
+    <string name="sleep_photo_preparing">Preparing the photo…</string>
+    <string name="sleep_photo_error">Could not open this photo</string>
+    <string name="sleep_photo_adjust">Adjust photo</string>
+    <string name="sleep_photo_adjust_summary">Move, zoom and turn the photo</string>
+    <string name="crop_title">Adjust photo</string>
+    <string name="crop_hint">Drag to move, pinch or double-tap to zoom</string>
+    <string name="crop_turn">Turn</string>
+    <string name="crop_done">Done</string>
     <string name="sleep_cat_weather">Weather</string>
     <string name="sleep_weather">Show weather</string>
     <string name="sleep_weather_summary">City, icon, temperature and condition</string>
@@ -55,6 +69,14 @@
     <string-array name="sleep_unit_entries">
         <item>@string/sleep_weather_celsius</item>
         <item>@string/sleep_weather_fahrenheit</item>
+    </string-array>
+    <string-array name="sleep_style_entries">
+        <item>@string/sleep_style_clock</item>
+        <item>@string/sleep_style_polaroid</item>
+    </string-array>
+    <string-array name="sleep_style_values" translatable="false">
+        <item>clock</item>
+        <item>polaroid</item>
     </string-array>
     <string-array name="sleep_unit_values">
         <item>c</item>

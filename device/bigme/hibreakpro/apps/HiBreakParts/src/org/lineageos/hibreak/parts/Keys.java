@@ -50,6 +50,20 @@ final class Keys {
     static final String SLEEP_WEATHER_DATA = PREFIX + "sleep_weather_data";
     // "1;begin ms;end ms;all day 1/0;title" (all-day events in local midnights)
     static final String SLEEP_CALENDAR_DATA = PREFIX + "sleep_calendar_data";
+    // Sleep screen style (SleepPhoto; read by EinkSleepScreen when it appears): "clock" (the
+    // default: large clock, date, icons, weather and next event) or "polaroid" (the chosen photo
+    // in a print-like frame, the time and the rest small along its bottom edge).
+    static final String SLEEP_STYLE = PREFIX + "sleep_style";
+    // The recipe and picture size the shown photo was made with (SleepPhoto.Recipe): a
+    // different one makes it again from the kept photo.
+    static final String SLEEP_PHOTO_RECIPE = PREFIX + "sleep_photo_recipe";
+    // Optional override of the recipe, "median,clarity,detail,maxGain[,panelGamma]" (for
+    // tuning on the panel: settings put system hibreak_sleep_photo_tune 0.5,0.35,0.6,2.5,1.2).
+    static final String SLEEP_PHOTO_TUNE = PREFIX + "sleep_photo_tune";
+    // Time (ms) the photo was last replaced: SystemUI reloads the photo when it changes.
+    static final String SLEEP_PHOTO_VERSION = PREFIX + "sleep_photo_version";
+    // The photo's crop, SleepPhoto.Crop: "1;rotation;left;top;right;bottom".
+    static final String SLEEP_PHOTO_CROP = PREFIX + "sleep_photo_crop";
 
     static final int DEFAULT_WARMTH = 70;
     // GR III-calibrated A2 level map and gamma 1.35 (g1/a2_16 + corpus bench: keeps light UI

@@ -87,6 +87,22 @@
             </intent-filter>
         </activity>
 
+        <!-- Sleep screen photo: move, zoom and turn it (SettingsFragment opens it) -->
+        <activity
+            android:name=".SleepPhotoCropActivity"
+            android:label="@string/crop_title"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|uiMode|density|fontScale|keyboard|keyboardHidden"
+            android:exported="false" />
+
+        <!-- The sleep screen's photo for SystemUI (SleepPhotoProvider checks the caller's
+             signature: platform key only). -->
+        <provider
+            android:name=".SleepPhotoProvider"
+            android:authorities="org.lineageos.hibreak.parts.sleepphoto"
+            android:directBootAware="true"
+            android:exported="true" />
+
         <!-- ReadingToast: only the system uid sends it (KeyHandler, ShortcutActivity) -->
         <receiver
             android:name=".ReadingToast$Receiver"

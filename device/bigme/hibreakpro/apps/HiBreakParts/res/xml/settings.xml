@@ -3,6 +3,23 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <PreferenceCategory android:title="@string/cat_sleep">
+        <!-- SettingsFragment stores the style itself: Photo needs a photo first. -->
+        <ListPreference
+            android:key="sleep_style"
+            android:title="@string/sleep_style"
+            android:entries="@array/sleep_style_entries"
+            android:entryValues="@array/sleep_style_values"
+            android:defaultValue="clock"
+            android:persistent="false" />
+        <Preference
+            android:key="sleep_photo"
+            android:title="@string/sleep_photo"
+            android:persistent="false" />
+        <Preference
+            android:key="sleep_photo_adjust"
+            android:title="@string/sleep_photo_adjust"
+            android:summary="@string/sleep_photo_adjust_summary"
+            android:persistent="false" />
         <Preference
             android:key="sleep_screen"
             android:title="@string/sleep_title"

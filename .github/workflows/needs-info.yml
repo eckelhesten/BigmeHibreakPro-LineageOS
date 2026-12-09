@@ -1,0 +1,82 @@
+name: needs-info
+
+# Public repo only (scripts/publish-public.sh exports this one workflow).
+# An issue labelled needs-info waits for its reporter:
+#   - a reply from the reporter removes the label (and reopens the issue if this workflow closed it);
+#   - no reply from the reporter 14 days after the label was added closes it as not planned.
+# Only the reporter's comments count, so the maintainer can comment freely while waiting.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: needs-info
+  cancel-in-progress: false
+
+jobs:
+  reporter-replied:
+    if: >-
+      github.repository == 'eckelhesten/BigmeHibreakPro-LineageOS' &&
+      github.event_name == 'issue_comment' &&
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'needs-info') &&
+      github.event.comment.user.login == github.event.issue.user.login
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'needs-info' });
+            // Reopen only what this workflow closed, never an issue the maintainer closed.
+            if (issue.state === 'closed' && issue.closed_by?.login === 'github-actions[bot]') {
+              await github.rest.issues.update({ owner, repo, issue_number, state: 'open' });
+            }
+
+  close-stale:
+    if: >-
+      github.repository == 'eckelhesten/BigmeHibreakPro-LineageOS' &&
+      github.event_name != 'issue_comment'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const DAYS = 14;
+            const { owner, repo } = context.repo;
+            const issues = await github.paginate(github.rest.issues.listForRepo,
+              { owner, repo, state: 'open', labels: 'needs-info', per_page: 100 });
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              const issue_number = issue.number;
+              const events = await github.paginate(github.rest.issues.listEvents,
+                { owner, repo, issue_number, per_page: 100 });
+              const labelled = events.filter(e => e.event === 'labeled' && e.label?.name === 'needs-info').pop();
+              if (!labelled) continue;
+              const since = new Date(labelled.created_at);
+              const comments = await github.paginate(github.rest.issues.listComments,
+                { owner, repo, issue_number, since: labelled.created_at, per_page: 100 });
+              if (comments.some(c => c.user.login === issue.user.login && new Date(c.created_at) > since)) {
+                // A reply the comment trigger missed (for example while Actions was off).
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'needs-info' });
+                core.info(`#${issue_number}: reporter replied, label removed`);
+                continue;
+              }
+              const days = (Date.now() - since) / 86400000;
+              if (days < DAYS) { core.info(`#${issue_number}: waiting, ${days.toFixed(1)} days`); continue; }
+              await github.rest.issues.createComment({ owner, repo, issue_number, body:
+                `Closing this because the details asked for above haven't arrived in ${DAYS} days. ` +
+                `Reply here with them and the issue reopens automatically.` });
+              await github.rest.issues.update({ owner, repo, issue_number, state: 'closed', state_reason: 'not_planned' });
+              core.info(`#${issue_number}: closed after ${days.toFixed(1)} days`);
+            }

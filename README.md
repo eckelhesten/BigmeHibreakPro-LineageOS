@@ -10,7 +10,7 @@ Clean Android without Bigme's bloatware and questionable software, with a custom
 
 - **E-ink profiles:** **Default** for everyday speed, **Reading** for sharper pages (e-reader apps switch automatically).
 - **Front light:** Warmth control and auto-brightness.
-- **Sleep screen:** Clock, optional weather, and next calendar event.
+- **Sleep screen:** Clock, optional weather, and next calendar event, or a photo of your choice (crop it on the phone) in a print-like frame, with the time, date, weather, battery, next event and notification icons along its bottom edge.
 - **Quick controls:** E-ink Quick Settings tiles and remappable side keys.
 
 ## Flavours

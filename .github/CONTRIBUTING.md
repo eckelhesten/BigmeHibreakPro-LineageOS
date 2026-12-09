@@ -9,6 +9,10 @@ pick the template that fits. The most useful reports name the ROM version and fl
 it worked on stock, and include a log (`adb logcat -d`). For anything on the screen, add a photo or
 short video of the phone: screenshots don't show what the e-ink panel actually displays.
 
+If a report is missing something needed to look into it, it gets the `needs-info` label. Replying
+with the details removes the label; without a reply from the reporter it closes after 14 days, and
+a later reply reopens it.
+
 ## Sending fixes
 
 This repository is published from a private working tree, so pull requests are not merged

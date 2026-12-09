@@ -1,0 +1,95 @@
+name: App problem
+description: An app crashes, won't start or behaves differently from stock.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Most app problems on a custom ROM come from how the app was installed (a missing part of the app) or from microG, not from the ROM itself. The details below tell those apart, so they are all required.
+        If something is missing, the issue gets the **needs-info** label and closes by itself after 14 days without a reply from you.
+  - type: input
+    id: version
+    attributes:
+      label: ROM version
+      description: Settings > About phone > Android version > LineageOS version, or the zip you installed.
+      placeholder: lineage-23.2-hibreakpro-1.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: flavour
+    attributes:
+      label: Flavour
+      options:
+        - gapps
+        - microG
+        - vanilla
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: App and version
+      placeholder: Google Photos 7.12.0
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where did you install the app from?
+      options:
+        - Play Store
+        - Aurora Store
+        - F-Droid (or another F-Droid repository)
+        - An APK or bundle (.apk, .apkm, .xapk) downloaded from a website
+        - Restored from a backup
+        - Something else (explain below)
+    validations:
+      required: true
+  - type: dropdown
+    id: stock
+    attributes:
+      label: Did it work on stock firmware?
+      options:
+        - Yes, with the app installed the same way
+        - Yes, but on stock it came from somewhere else (for example the Play Store)
+        - "No"
+        - Don't know
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        1. Open ...
+        2. Tap ...
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+  - type: textarea
+    id: pmpath
+    attributes:
+      label: Installed parts of the app
+      description: |
+        With USB debugging on, find the package name with `adb shell pm list packages | grep -i <part of the app name>`, then run `adb shell pm path <package name>` and paste the output.
+        It shows whether every part of the app is installed (for example `split_config.arm64_v8a.apk`, which holds its native code).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Run `adb logcat -c`, reproduce the problem, then run `adb logcat -d > logcat.txt` and attach the whole file (drag it into this box).
+        Don't filter it to errors: the reason is usually on the lines around the crash.
+        Logs can contain phone numbers, account names and IMEIs: look through them and mask anything private before posting.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Settings you changed, other apps involved, workarounds you found.

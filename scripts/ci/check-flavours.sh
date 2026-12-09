@@ -29,7 +29,29 @@ cleanup() {
 trap cleanup EXIT
 
 cert() { # apk -> SHA-256 of its first signer certificate
-  "$J" -jar "$A" verify --print-certs "$1" 2>/dev/null | awk '/^Signer .*certificate SHA-256 digest/{print $NF; exit}'
+  # Falls back to v1 alone: the microg flavour's GmsCore keeps only its v1 signature once the
+  # build has stored its JNI libraries uncompressed (fetch-microg.sh).
+  { "$J" -jar "$A" verify --print-certs "$1" 2>/dev/null \
+      || "$J" -jar "$A" verify --max-sdk-version 23 --print-certs "$1" 2>/dev/null; } |
+    awk '/^Signer .*certificate SHA-256 digest/{print $NF; exit}'
+}
+
+# apk -> true if every lib/*.so is stored uncompressed, 4 KiB-aligned, and lib/arm64-v8a exists:
+# Android loads a system app's libraries only from inside its APK (it never extracts them).
+jni_loadable() {
+  python3 -I - "$1" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z, open(sys.argv[1], 'rb') as f:
+    libs = [i for i in z.infolist() if i.filename.startswith('lib/') and i.filename.endswith('.so')]
+    ok = any(i.filename.startswith('lib/arm64-v8a/') for i in libs)
+    for i in libs:
+        f.seek(i.header_offset + 26)
+        n, m = int.from_bytes(f.read(2), 'little'), int.from_bytes(f.read(2), 'little')
+        data = i.header_offset + 30 + n + m
+        if i.compress_type != zipfile.ZIP_STORED or data % 4096:
+            print(i.filename); ok = False
+    sys.exit(0 if ok else 1)
+PY
 }
 
 # apk, certificate SHA-256 -> true if the certificate is in the APK's v3 signing lineage (a signer
@@ -144,6 +166,8 @@ for f in vanilla microg gapps; do
         c=$(cert "$gms")
         if [ -n "$MICROG_CERT" ] && [ "$c" = "$MICROG_CERT" ]; then ok "GmsCore signed by microG ($c)"
         else err "GmsCore cert $c, microG's is '${MICROG_CERT:-unknown}'"; fi
+        if bad_libs=$(jni_loadable "$gms"); then ok "GmsCore JNI libraries stored and aligned"
+        else err "GmsCore JNI libraries not loadable from the APK (issue 16): ${bad_libs:-no lib/arm64-v8a}"; fi
       fi
       [ -f "$S/etc/microg.xml" ] && ok "microg.xml defaults" || err "no /system/etc/microg.xml" ;;
     gapps)

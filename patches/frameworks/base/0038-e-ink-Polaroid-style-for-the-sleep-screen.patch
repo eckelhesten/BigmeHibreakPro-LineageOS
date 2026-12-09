@@ -1,0 +1,639 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Tue, 8 Dec 2026 21:50:59 +0100
+Subject: [PATCH] e-ink: Polaroid style for the sleep screen
+
+HiBreakParts (Settings > Display > E-ink & front light > Sleep screen >
+Style) offers Clock (the sleep screen as before) or Polaroid. With
+Polaroid, the photo chosen and cropped there sits in a white frame of
+the background colour, like a print (8 % of the screen's width at the
+sides and top, 19 % at the bottom), and the frame's deeper bottom edge
+holds the time and two lines beside it, aligned with the picture's
+edges, all in one text size with the clock exactly as tall as the two
+lines:
+
+- the date (the only semibold text), the weather icon and temperature,
+  and on the right a battery filled to its level, with a bolt while
+  plugged in;
+- the next event (title and its date in the short numeric form of the
+  phone's language), and on the right the notification icons; without
+  an event the icons move under the date.
+
+The weather and event lines of the footer are now shared helpers
+(weatherLine, eventLine).
+
+HiBreakParts prepares the photo at the size of the picture in the frame
+(upright, cropped, greys, made for the panel), so it is drawn pixel for
+pixel, and serves it read-only to platform-signed callers from
+content://org.lineageos.hibreak.parts.sleepphoto/photo. SystemUI loads
+it off the main thread whenever hibreak_sleep_photo_version or
+hibreak_sleep_style changes (the system user's settings, like the rest
+of the sleep screen), as a hardware bitmap, so showing the sleep screen
+never waits for it; until it is there the Clock style is drawn. Both
+settings are read when the sleep screen appears.
+---
+ .../systemui/shade/EinkSleepScreen.java       | 486 ++++++++++++++++--
+ 1 file changed, 455 insertions(+), 31 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+index b15c02ef..9e38cc1d 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+@@ -11,20 +11,27 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.res.Configuration;
++import android.database.ContentObserver;
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
+ import android.graphics.Paint;
+ import android.graphics.PixelFormat;
++import android.graphics.Path;
+ import android.graphics.PorterDuff;
+ import android.graphics.Rect;
++import android.graphics.RectF;
+ import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+ import android.graphics.drawable.Icon;
+ import android.hardware.display.AmbientDisplayConfiguration;
+ import android.hardware.display.DisplayManager;
++import android.net.Uri;
+ import android.os.BatteryManager;
+ import android.os.Handler;
+ import android.os.Looper;
++import android.os.ParcelFileDescriptor;
+ import android.os.PowerManager;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+@@ -102,6 +109,15 @@ import java.util.Set;
+  * hibreak_sleep_calendar_data = "1;begin ms;end ms;all day 1/0;title" (local times).
+  * Read at every redraw (the minute tick), so a change shows within a minute. With the footer
+  * shown, the battery moves to the top.
++ *
++ * Style (HiBreakParts, hibreak_sleep_style, read when the screen appears): "clock" (all of the
++ * above) or "polaroid": the photo chosen in HiBreakParts sits in a white frame of the background
++ * colour, like a print, and the frame's deeper bottom edge holds the time and, beside it, the
++ * date, weather and battery, then the next event and the notification icons (see drawPolaroid).
++ * HiBreakParts prepares the photo (at the size of the picture in the frame, greys) and serves it
++ * from content://org.lineageos.hibreak.parts.sleepphoto/photo; it is loaded off the main thread
++ * whenever hibreak_sleep_photo_version changes, so showing the sleep screen never waits for it
++ * (the clock style is drawn until it is there).
+  */
+ public final class EinkSleepScreen extends View implements StatusBarStateController.StateListener {
+     private static final String TAG = "EinkSleepScreen";
+@@ -117,6 +133,11 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private static final String CALENDAR_DATA = "hibreak_sleep_calendar_data";
+     /** Older weather is not shown (no network for that long). */
+     private static final long WEATHER_MAX_AGE = 12 * DateUtils.HOUR_IN_MILLIS;
++    private static final String STYLE = "hibreak_sleep_style";
++    private static final String STYLE_POLAROID = "polaroid";
++    private static final String PHOTO_VERSION = "hibreak_sleep_photo_version";
++    private static final Uri PHOTO_URI =
++            Uri.parse("content://org.lineageos.hibreak.parts.sleepphoto/photo");
+ 
+     private static EinkSleepScreen sInstance;
+     /**
+@@ -158,6 +179,9 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private final Typeface mTextTypeface = typeface(500);
+     private final Typeface mFooterTypeface = typeface(400);
+     private String mBatteryText;
++    // Battery for the Polaroid style: level 0-100 (-1 unknown), and whether it is plugged in.
++    private int mBatteryLevel = -1;
++    private boolean mBatteryCharging;
+     private int mWeight = 500;
+     private float mSize = 0.52f;
+     private boolean mShowIcons = true;
+@@ -180,6 +204,21 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     private long mEventEnd;
+     private boolean mEventAllDay;
+ 
++    // Polaroid style (see the class comment). mPhoto and mPhotoVersion only on the main thread.
++    private boolean mPolaroid;
++    private Bitmap mPhoto;
++    private long mPhotoVersion = -1;
++    private boolean mPhotoLoading;
++    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
++    private final Paint mPhotoPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
++    private final Paint mShapePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final Rect mPhotoSrc = new Rect();
++    private final Rect mPhotoDst = new Rect();
++    private final RectF mShape = new RectF();
++    private final Typeface mAccentTypeface = typeface(600);
++    private final TextPaint mAccentPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
++    private final Path mBolt = new Path();
++
+     /**
+      * Adds the (hidden) sleep screen in a window of its own, above every other window (also the
+      * navigation bar). Its layer is how SurfaceFlinger (frameworks/native EinkMotion) knows the
+@@ -330,6 +369,73 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         mNotifications = notifs;
+         setVisibility(GONE);
+         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
++        // The style and the photo are the device's (HiBreakParts writes the system user's).
++        final ContentObserver photoObserver = new ContentObserver(mMainHandler) {
++            @Override
++            public void onChange(boolean selfChange) {
++                updatePhoto();
++            }
++        };
++        try {
++            context.getContentResolver().registerContentObserver(
++                    Settings.System.getUriFor(STYLE), false, photoObserver, UserHandle.USER_SYSTEM);
++            context.getContentResolver().registerContentObserver(
++                    Settings.System.getUriFor(PHOTO_VERSION), false, photoObserver,
++                    UserHandle.USER_SYSTEM);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "photo settings observer", e);
++        }
++        mMainHandler.post(this::updatePhoto);
++    }
++
++    private boolean polaroidSelected() {
++        return STYLE_POLAROID.equals(Settings.System.getStringForUser(mContext.getContentResolver(),
++                STYLE, UserHandle.USER_SYSTEM));
++    }
++
++    /**
++     * Main thread: loads the photo when the Polaroid style is chosen and the photo changed, frees
++     * it when the clock style is chosen. Decoding happens off the main thread.
++     */
++    private void updatePhoto() {
++        if (!polaroidSelected()) {
++            mPhoto = null;
++            mPhotoVersion = -1;
++            return;
++        }
++        final long version = Settings.System.getLongForUser(mContext.getContentResolver(),
++                PHOTO_VERSION, 0, UserHandle.USER_SYSTEM);
++        if (mPhotoLoading || (mPhoto != null && version == mPhotoVersion)) return;
++        mPhotoLoading = true;
++        new Thread(() -> {
++            Bitmap photo = null;
++            try (ParcelFileDescriptor fd = mContext.getContentResolver()
++                    .openFileDescriptor(PHOTO_URI, "r")) {
++                final BitmapFactory.Options options = new BitmapFactory.Options();
++                // In graphics memory, drawn without an upload when the sleep screen appears.
++                options.inPreferredConfig = Bitmap.Config.HARDWARE;
++                photo = BitmapFactory.decodeFileDescriptor(fd.getFileDescriptor(), null, options);
++            } catch (Exception e) {
++                Log.w(TAG, "sleep screen photo", e);
++            }
++            final Bitmap loaded = photo;
++            mMainHandler.post(() -> {
++                mPhotoLoading = false;
++                if (!polaroidSelected()) return;
++                mPhoto = loaded;
++                mPhotoVersion = loaded != null ? version : -1;
++                if (loaded != null && getVisibility() == VISIBLE && mPolaroid) {
++                    // Up already (e.g. asleep since SystemUI started): one update to the panel.
++                    EinkDozeScreenOff.requestUpdate();
++                    invalidate();
++                }
++                // Changed again while loading: load the newest one.
++                if (Settings.System.getLongForUser(mContext.getContentResolver(), PHOTO_VERSION,
++                        0, UserHandle.USER_SYSTEM) != version) {
++                    updatePhoto();
++                }
++            });
++        }, "EinkSleepPhoto").start();
+     }
+ 
+     /** As DozeParameters.getAlwaysOn(): the always-on display is on, not off for battery saver. */
+@@ -385,6 +491,9 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+                 / 1000f;
+         mFooterIcon = SystemProperties.getInt("debug.sysui.eink_sleep.footer_icon", 135)
+                 / 100f;
++        mPolaroid = polaroidSelected();
++        // Not loaded yet (or failed before): this time the clock style, the photo next time.
++        if (mPolaroid && mPhoto == null) updatePhoto();
+         if (getParent() instanceof ViewGroup) bringToFront();
+         setVisibility(VISIBLE);
+         refresh();
+@@ -645,6 +754,7 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+ 
+     private void loadBattery() {
+         mBatteryText = null;
++        mBatteryLevel = -1;
+         if (!mShowBattery) return;
+         Intent battery = mContext.registerReceiver(null,
+                 new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+@@ -654,6 +764,8 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+             boolean charging = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+             if (level >= 0 && scale > 0) {
+                 mBatteryText = (charging ? "⚡︎ " : "") + (level * 100 / scale) + " %";
++                mBatteryLevel = Math.min(100, level * 100 / scale);
++                mBatteryCharging = charging;
+             }
+         }
+     }
+@@ -667,6 +779,10 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+         final int bg = night ? Color.BLACK : Color.WHITE;
+         final int fg = night ? Color.WHITE : Color.BLACK;
++        if (mPolaroid && mPhoto != null && canvas.isHardwareAccelerated()) {
++            drawPolaroid(canvas, w, h, fg, bg);
++            return;
++        }
+         canvas.drawColor(bg);
+ 
+         Calendar now = Calendar.getInstance();
+@@ -738,6 +854,300 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         }
+     }
+ 
++    /**
++     * Polaroid style: the photo in a white frame of the background colour, like a print, whose
++     * deeper bottom edge holds the clock and two lines beside it. Line 1: the date, the weather
++     * (icon, temperature) and, on the right, the battery filled to its level. Line 2: the next
++     * event (title, date) and, on the right, the notification icons; without an event the icons
++     * move under the date. Line 2 a size smaller, so the event's title has room; the date the
++     * only semibold, and the clock exactly as tall as the two lines.
++     */
++    private void drawPolaroid(Canvas canvas, int w, int h, int fg, int bg) {
++        // All sizes in this unit: the screen's width in portrait, less in landscape.
++        final float u = Math.min(Math.min(w, h), h * 0.72f);
++        final float text = u * 0.036f;
++        mFooterPaint.setColor(fg);
++        mFooterPaint.setTypeface(mFooterTypeface);
++        mFooterPaint.setTextAlign(Paint.Align.LEFT);
++        mFooterPaint.setTextSize(text);
++        mAccentPaint.setColor(fg);
++        mAccentPaint.setTypeface(mAccentTypeface);
++        mAccentPaint.setTextAlign(Paint.Align.LEFT);
++        mAccentPaint.setTextSize(text);
++        final float cap = capHeight();
++        final float line = text * 1.75f;
++        // The frame, as HiBreakParts' SleepPhoto.photoArea: it made the photo at the picture's
++        // size, so in portrait it is drawn pixel for pixel; otherwise centre-cropped.
++        final int frame = Math.round(Math.min(w, h) * FRAME_SHARE);
++        final int bottom = Math.round(Math.min(w, h) * BOTTOM_SHARE);
++        canvas.drawColor(bg);
++        final int pw = mPhoto.getWidth();
++        final int ph = mPhoto.getHeight();
++        final int dw = w - 2 * frame;
++        final int dh = h - frame - bottom;
++        if (pw == dw && ph == dh) {
++            mPhotoSrc.set(0, 0, pw, ph);
++        } else {
++            final float scale = Math.max((float) dw / pw, (float) dh / ph);
++            final int cw = Math.round(dw / scale);
++            final int ch = Math.round(dh / scale);
++            mPhotoSrc.set((pw - cw) / 2, (ph - ch) / 2, (pw - cw) / 2 + cw, (ph - ch) / 2 + ch);
++        }
++        mPhotoDst.set(frame, frame, w - frame, h - bottom);
++        canvas.drawBitmap(mPhoto, mPhotoSrc, mPhotoDst, mPhotoPaint);
++
++        // In the bottom edge, between the picture and the screen's edge: the clock, its digits
++        // from the top of line 1 to the baseline of line 2, and the two lines beside it.
++        final float base1 = h - bottom + (bottom - cap - line) / 2f + cap;
++        final float base2 = base1 + line;
++        final Calendar now = Calendar.getInstance();
++        final boolean is24 = DateFormat.is24HourFormat(mContext, ActivityManager.getCurrentUser());
++        int hour = is24 ? now.get(Calendar.HOUR_OF_DAY) : now.get(Calendar.HOUR);
++        if (!is24 && hour == 0) hour = 12;
++        final String time = String.format(Locale.ROOT, is24 ? "%02d:%02d" : "%d:%02d", hour,
++                now.get(Calendar.MINUTE));
++        if (mTimeTypeface == null || mTimeTypefaceWeight != mWeight) {
++            mTimeTypeface = clockTypeface(mWeight);
++            mTimeTypefaceWeight = mWeight;
++        }
++        mTimePaint.setColor(fg);
++        mTimePaint.setTypeface(mTimeTypeface);
++        mTimePaint.setFontVariationSettings(
++                mTimeTypefaceIsFlex ? "'wght' " + mWeight + ", 'opsz' 144" : "'wght' " + mWeight);
++        mTimePaint.setFontFeatureSettings("tnum");
++        mTimePaint.setTextAlign(Paint.Align.LEFT);
++        mTimePaint.setTextSize(100f);
++        mTimePaint.getTextBounds("0", 0, 1, mBounds);
++        final float clockSize = 100f * (line + cap) / mBounds.height();
++        mTimePaint.setTextSize(clockSize);
++        final float x = frame;
++        final float right = w - frame;
++
++        // Line 1 (the date, the weather beside it, the battery on the right) must fit beside the
++        // clock: where it doesn't (a long date, a wide temperature), the clock gives way, down
++        // to the size it has at line 2's text size; beyond that line 1 takes line 2's text size
++        // and the clock gives the rest. Nothing on line 1 is left out.
++        final float small = u * 0.032f;
++        final String date = DateFormat.format(DateFormat.getBestDateTimePattern(
++                Locale.getDefault(), "EEEdMMM"), now).toString();
++        final float batteryWidth = drawPolaroidBattery(null, 0f, base1, cap, fg);
++        final float clockWidth = mTimePaint.measureText(time);
++        final float least = (small * 1.6f + cap * small / text) / (line + cap);
++        float text1 = text;
++        float cap1 = cap;
++        float dateWidth = mAccentPaint.measureText(date);
++        float weatherWidth = polaroidWeatherWidth(cap1);
++        // Two pixels to spare: text widths don't scale exactly with the size.
++        float over = x + clockWidth + text * 1.3f + dateWidth
++                + (weatherWidth > 0 ? text1 * 0.9f + weatherWidth : 0f) + text1 + batteryWidth
++                + 2f - right;
++        if (over > clockWidth * (1f - least)) {
++            text1 = small;
++            mAccentPaint.setTextSize(text1);
++            mFooterPaint.setTextSize(text1);
++            cap1 = capHeight();
++            dateWidth = mAccentPaint.measureText(date);
++            weatherWidth = polaroidWeatherWidth(cap1);
++            over = x + clockWidth + text * 1.3f + dateWidth
++                    + (weatherWidth > 0 ? text1 * 0.9f + weatherWidth : 0f) + text1 + batteryWidth
++                    + 2f - right;
++        }
++        if (over > 0) {
++            // At line 2's size line 1 can't give more: the clock gives what it needs.
++            final float floor = text1 == text ? least : 0.5f;
++            mTimePaint.setTextSize(clockSize * Math.max(floor, 1f - over / clockWidth));
++        }
++        canvas.drawText(time, x, base2, mTimePaint);
++        final float x2 = x + mTimePaint.measureText(time) + text * 1.3f;
++
++        canvas.drawText(date, x2, base1, mAccentPaint);
++        drawPolaroidBattery(canvas, right - batteryWidth, base1, cap, fg);
++        final float weatherX = x2 + dateWidth + text1 * 0.9f;
++        drawPolaroidWeather(canvas, weatherX, base1, right - batteryWidth - text1 - weatherX,
++                cap1, fg, bg);
++
++        // Line 2, smaller (the event's title gets the room): the next event, the icons on the
++        // right; without an event, the icons alone.
++        mFooterPaint.setTextSize(small);
++        final float smallCap = capHeight();
++        final float iconSize = smallCap * 1.45f;
++        final float iconGap = iconSize * 0.55f;
++        if (mEventTitle == null) {
++            drawPolaroidIcons(canvas, x2, base2, right - x2, smallCap, iconSize, iconGap, fg);
++        } else {
++            final float iconRoom = (right - x2) * 0.3f;
++            final float iconsWidth = drawPolaroidIcons(null, 0f, base2, iconRoom, smallCap,
++                    iconSize, iconGap, fg);
++            drawPolaroidIcons(canvas, right - iconsWidth, base2, iconRoom, smallCap, iconSize,
++                    iconGap, fg);
++            drawPolaroidEvent(canvas, x2, base2,
++                    right - x2 - iconsWidth - (iconsWidth > 0 ? small : 0f), smallCap, fg);
++        }
++    }
++
++    /** Width of the weather (icon, temperature), 0 without weather. */
++    private float polaroidWeatherWidth(float cap) {
++        if (mWeatherCity == null) return 0f;
++        return EinkWeatherIcon.width(mWeatherKind, mWeatherDay, cap * 1.6f)
++                + mFooterPaint.getTextSize() * 0.35f + mFooterPaint.measureText(mWeatherTemp);
++    }
++
++    /** Weather icon and temperature, if they fit in maxWidth. */
++    private void drawPolaroidWeather(Canvas canvas, float x, float base, float maxWidth, float cap,
++            int fg, int bg) {
++        if (mWeatherCity == null) return;
++        final float size = cap * 1.6f;
++        final float iconWidth = EinkWeatherIcon.width(mWeatherKind, mWeatherDay, size);
++        final float space = mFooterPaint.getTextSize() * 0.35f;
++        if (iconWidth + space + mFooterPaint.measureText(mWeatherTemp) > maxWidth) return;
++        EinkWeatherIcon.draw(canvas, mWeatherKind, mWeatherDay, x, base - cap / 2f, size, fg, bg);
++        canvas.drawText(mWeatherTemp, x + iconWidth + space, base, mFooterPaint);
++    }
++
++    /**
++     * The next event: calendar glyph, title and its date in the short numeric form of the
++     * phone's language ("12/10", "10.12."); the title gives way first.
++     */
++    private void drawPolaroidEvent(Canvas canvas, float x, float base, float maxWidth, float cap,
++            int fg) {
++        final float glyph = cap * 1.3f;
++        final float glyphWidth = glyph * CALENDAR_ASPECT;
++        final float space = mFooterPaint.getTextSize() * 0.35f;
++        final long now = System.currentTimeMillis();
++        final String sep = " · ";
++        String day = DateFormat.format(DateFormat.getBestDateTimePattern(Locale.getDefault(),
++                "Md"), Math.max(mEventBegin, now)).toString();
++        final float sepWidth = mFooterPaint.measureText(sep);
++        float textRoom = maxWidth - glyphWidth - space;
++        if (textRoom < mFooterPaint.getTextSize() * 2) return;
++        final float titleRoom = textRoom - sepWidth - mFooterPaint.measureText(day);
++        String title = titleRoom > mFooterPaint.getTextSize() * 3
++                ? ellipsize(mEventTitle, titleRoom) : null;
++        if (title == null) day = ellipsize(day, textRoom);
++        drawCalendarGlyph(canvas, x, base - cap / 2f, glyph, fg);
++        float tx = x + glyphWidth + space;
++        if (title != null) {
++            canvas.drawText(title, tx, base, mFooterPaint);
++            tx += mFooterPaint.measureText(title);
++            canvas.drawText(sep, tx, base, mFooterPaint);
++            tx += sepWidth;
++        }
++        canvas.drawText(day, tx, base, mFooterPaint);
++    }
++
++    /** As many notification icons as fit in maxWidth; returns their width. */
++    private float drawPolaroidIcons(Canvas canvas, float x, float base, float maxWidth, float cap,
++            float size, float gap, int fg) {
++        final int count = maxWidth <= 0 ? 0
++                : Math.min(mIcons.size(), (int) ((maxWidth + gap) / (size + gap)));
++        if (count == 0) return 0f;
++        if (canvas != null) {
++            final int top = Math.round(base - cap / 2f - size / 2f);
++            float ix = x;
++            for (int i = 0; i < count; i++) {
++                final Drawable d = mIcons.get(i);
++                d.setColorFilter(fg, PorterDuff.Mode.SRC_IN);
++                d.setBounds(Math.round(ix), top, Math.round(ix + size), top + Math.round(size));
++                d.draw(canvas);
++                ix += size + gap;
++            }
++        }
++        return count * size + (count - 1) * gap;
++    }
++
++    /**
++     * An outlined battery filled to the level, a bolt in front while plugged in; returns its
++     * width. Drawn only when canvas != null.
++     */
++    private float drawPolaroidBattery(Canvas canvas, float x, float base, float cap, int fg) {
++        if (!mShowBattery || mBatteryLevel < 0) return 0f;
++        final float mid = base - cap / 2f;
++        final float boltHeight = cap * 1.25f;
++        final float boltWidth = mBatteryCharging ? boltHeight * 0.62f : 0f;
++        final float boltGap = mBatteryCharging ? mFooterPaint.getTextSize() * 0.25f : 0f;
++        final float height = cap * 1.3f;
++        final float width = height * 2.1f;
++        final float stroke = Math.max(1.5f, cap * 0.09f);
++        final float nub = height * 0.12f;
++        final float total = boltWidth + boltGap + width + stroke * 0.4f + nub;
++        if (canvas == null) return total;
++        mShapePaint.setColor(fg);
++        if (mBatteryCharging) {
++            final float top = mid - boltHeight / 2f;
++            mBolt.reset();
++            mBolt.moveTo(x + 0.62f * boltWidth, top);
++            mBolt.lineTo(x + 0.05f * boltWidth, top + 0.58f * boltHeight);
++            mBolt.lineTo(x + 0.44f * boltWidth, top + 0.58f * boltHeight);
++            mBolt.lineTo(x + 0.34f * boltWidth, top + boltHeight);
++            mBolt.lineTo(x + 0.95f * boltWidth, top + 0.4f * boltHeight);
++            mBolt.lineTo(x + 0.55f * boltWidth, top + 0.4f * boltHeight);
++            mBolt.lineTo(x + 0.7f * boltWidth, top);
++            mBolt.close();
++            mShapePaint.setStyle(Paint.Style.FILL);
++            canvas.drawPath(mBolt, mShapePaint);
++        }
++        final float left = x + boltWidth + boltGap;
++        final float top = mid - height / 2f;
++        final float radius = height * 0.22f;
++        mShapePaint.setStyle(Paint.Style.STROKE);
++        mShapePaint.setStrokeWidth(stroke);
++        mShape.set(left + stroke / 2f, top + stroke / 2f, left + width - stroke / 2f,
++                top + height - stroke / 2f);
++        canvas.drawRoundRect(mShape, radius, radius, mShapePaint);
++        mShapePaint.setStyle(Paint.Style.FILL);
++        mShape.set(left + width + stroke * 0.4f, mid - height * 0.2f,
++                left + width + stroke * 0.4f + nub, mid + height * 0.2f);
++        canvas.drawRoundRect(mShape, nub * 0.4f, nub * 0.4f, mShapePaint);
++        // The fill, a hairline inside the outline; a sliver even when nearly empty.
++        final float inset = stroke * 1.9f;
++        final float level = Math.max(0.04f, mBatteryLevel / 100f);
++        mShape.set(left + inset, top + inset, left + inset + (width - 2 * inset) * level,
++                top + height - inset);
++        final float fillRadius = Math.max(0f, radius - inset);
++        canvas.drawRoundRect(mShape, fillRadius, fillRadius, mShapePaint);
++        return total;
++    }
++
++    /**
++     * The print's white frame as shares of the screen's shorter side: the sides and the top, and
++     * the deeper bottom edge. HiBreakParts' SleepPhoto (FRAME_SHARE, BOTTOM_SHARE) makes the
++     * photo for the picture inside: keep them equal.
++     */
++    private static final float FRAME_SHARE = 0.08f;
++    private static final float BOTTOM_SHARE = 0.19f;
++
++    /** Width of the calendar glyph per unit of height. */
++    private static final float CALENDAR_ASPECT = 0.92f;
++
++    /**
++     * A small calendar sheet, centred on centerY: an outlined page with a solid header and two
++     * rings, in the stroke weight of the weather icons.
++     */
++    private void drawCalendarGlyph(Canvas canvas, float left, float centerY, float height,
++            int fg) {
++        final float width = height * CALENDAR_ASPECT;
++        final float stroke = Math.max(1.5f, height * 0.09f);
++        final float top = centerY - height / 2f + height * 0.12f;
++        final float bottom = centerY + height / 2f;
++        final float radius = height * 0.14f;
++        mShapePaint.setColor(fg);
++        mShapePaint.setStyle(Paint.Style.STROKE);
++        mShapePaint.setStrokeWidth(stroke);
++        mShape.set(left + stroke / 2f, top + stroke / 2f, left + width - stroke / 2f,
++                bottom - stroke / 2f);
++        canvas.drawRoundRect(mShape, radius, radius, mShapePaint);
++        // The header band and the two rings.
++        mShapePaint.setStyle(Paint.Style.FILL);
++        canvas.drawRect(left + stroke / 2f, top + stroke / 2f, left + width - stroke / 2f,
++                top + height * 0.3f, mShapePaint);
++        final float ringTop = centerY - height / 2f;
++        final float ringWidth = Math.max(1.5f, height * 0.1f);
++        for (float rx : new float[] {left + width * 0.3f, left + width * 0.7f}) {
++            canvas.drawRect(rx - ringWidth / 2f, ringTop, rx + ringWidth / 2f,
++                    top + height * 0.12f, mShapePaint);
++        }
++    }
++
+     /** The footer (see the class comment): one size, one weight, each item on one line. */
+     private void drawFooter(Canvas canvas, int w, int h, int fg, int bg) {
+         final int ref = Math.min(w, h);
+@@ -747,48 +1157,62 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+         mFooterPaint.setTypeface(mFooterTypeface);
+         mFooterPaint.setTextAlign(Paint.Align.LEFT);
+         mFooterPaint.setTextSize(ref * mFooterSize);
+-        final String sep = " \u00b7 ";
+         final boolean both = mWeatherCity != null && mEventTitle != null;
+ 
+         if (mWeatherCity != null) {
+-            // Berlin · [icon] 5°C · Cloudy; the city gives way first.
+             final float baseline = both ? bottom - ref * mFooterLeading : bottom;
+-            final float cap = capHeight();
+-            final float iconHeight = cap * mFooterIcon;
+-            final float iconWidth = EinkWeatherIcon.width(mWeatherKind, mWeatherDay, iconHeight);
+-            final float iconGap = mFooterPaint.measureText(" ");
+-            final String rawTail = mWeatherTemp
+-                    + (mWeatherCondition != null ? sep + mWeatherCondition : "");
+-            final String tail = ellipsize(rawTail, Math.max(0f, maxWidth - iconWidth - iconGap));
+-            final float fixed = iconWidth + iconGap + mFooterPaint.measureText(tail)
+-                    + mFooterPaint.measureText(sep);
+-            final float cityRoom = maxWidth - fixed;
+-            final String head = cityRoom > mFooterPaint.getTextSize() * 2
+-                    ? ellipsize(mWeatherCity, cityRoom) + sep : "";
+-            final float headWidth = mFooterPaint.measureText(head);
+-            float x = (w - (headWidth + iconWidth + iconGap
+-                    + mFooterPaint.measureText(tail))) / 2f;
+-            canvas.drawText(head, x, baseline, mFooterPaint);
+-            x += headWidth;
+-            EinkWeatherIcon.draw(canvas, mWeatherKind, mWeatherDay, x, baseline - cap / 2f,
+-                    iconHeight, fg, bg);
+-            x += iconWidth + iconGap;
+-            canvas.drawText(tail, x, baseline, mFooterPaint);
++            final float width = weatherLine(null, 0, 0, maxWidth, fg, bg);
++            weatherLine(canvas, (w - width) / 2f, baseline, maxWidth, fg, bg);
+         }
+-
+         if (mEventTitle != null) {
+-            // Tomorrow 19:30 · Eat candy; the title gives way, the time never does.
+-            final String whenOnly = describeWhen(System.currentTimeMillis());
+-            final String when = whenOnly + sep;
+-            final float titleRoom = maxWidth - mFooterPaint.measureText(when);
+-            final String line = titleRoom > mFooterPaint.getTextSize()
+-                    ? when + ellipsize(mEventTitle, titleRoom)
+-                    : ellipsize(whenOnly, maxWidth);
++            final String line = eventLine(maxWidth);
+             canvas.drawText(line, (w - mFooterPaint.measureText(line)) / 2f, bottom,
+                     mFooterPaint);
+         }
+     }
+ 
++    /**
++     * The weather line in mFooterPaint, "Berlin · [icon] 5°C · Cloudy", at most maxWidth (the
++     * city gives way first): drawn from x on the baseline, or only measured with a null canvas.
++     * Returns its width.
++     */
++    private float weatherLine(Canvas canvas, float x, float baseline, float maxWidth, int fg,
++            int bg) {
++        final String sep = " \u00b7 ";
++        final float cap = capHeight();
++        final float iconHeight = cap * mFooterIcon;
++        final float iconWidth = EinkWeatherIcon.width(mWeatherKind, mWeatherDay, iconHeight);
++        final float iconGap = mFooterPaint.measureText(" ");
++        final String rawTail = mWeatherTemp
++                + (mWeatherCondition != null ? sep + mWeatherCondition : "");
++        final String tail = ellipsize(rawTail, Math.max(0f, maxWidth - iconWidth - iconGap));
++        final float fixed = iconWidth + iconGap + mFooterPaint.measureText(tail)
++                + mFooterPaint.measureText(sep);
++        final float cityRoom = maxWidth - fixed;
++        final String head = cityRoom > mFooterPaint.getTextSize() * 2
++                ? ellipsize(mWeatherCity, cityRoom) + sep : "";
++        final float headWidth = mFooterPaint.measureText(head);
++        final float tailWidth = mFooterPaint.measureText(tail);
++        if (canvas != null) {
++            canvas.drawText(head, x, baseline, mFooterPaint);
++            EinkWeatherIcon.draw(canvas, mWeatherKind, mWeatherDay, x + headWidth,
++                    baseline - cap / 2f, iconHeight, fg, bg);
++            canvas.drawText(tail, x + headWidth + iconWidth + iconGap, baseline, mFooterPaint);
++        }
++        return headWidth + iconWidth + iconGap + tailWidth;
++    }
++
++    /** "Tomorrow 19:30 · Eat candy" in mFooterPaint, at most maxWidth: the title gives way. */
++    private String eventLine(float maxWidth) {
++        final String sep = " \u00b7 ";
++        final String whenOnly = describeWhen(System.currentTimeMillis());
++        final String when = whenOnly + sep;
++        final float titleRoom = maxWidth - mFooterPaint.measureText(when);
++        return titleRoom > mFooterPaint.getTextSize()
++                ? when + ellipsize(mEventTitle, titleRoom)
++                : ellipsize(whenOnly, maxWidth);
++    }
++
+     /** Height of a capital letter at the footer paint's current size. */
+     private float capHeight() {
+         mFooterPaint.getTextBounds("H", 0, 1, mBounds);
+-- 
+2.50.1 (Apple Git-155)
+

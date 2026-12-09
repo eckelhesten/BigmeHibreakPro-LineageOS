@@ -139,11 +139,16 @@ soong_namespace {}
 android_app_import {
     name: "GmsCore",
     apk: "GmsCore.apk",
-    // Installed byte for byte: by default the build uncompresses a priv-app's dex files, which
-    // breaks microG's signature (v2 scheme), and Android then rejects the APK.
+    // Not preprocessed: the build stores the JNI libraries (and dex) uncompressed and page-aligns
+    // the APK, as for any presigned system app (LineageOS for microG's prebuilt does the same).
+    // microG ships them compressed, and Android never extracts a system app's libraries, so a
+    // byte-for-byte copy left GmsCore without libmapbox-gl, cronet etc. (issue 16: every
+    // microG map crashed its app). Repacking drops the v2 signature block; the v1 (JAR)
+    // signature stays fully valid, and Android only collects certificates for APKs on verified
+    // partitions and accepts v1 below targetSdk 30 (GmsCore targets 29; Soong refuses a
+    // presigned, non-preprocessed APK at 30+, so a future microG that targets 30 fails the build).
+    // All ABIs stay: removing entries listed in META-INF/MANIFEST.MF breaks the v1 signature.
     presigned: true,
-    preprocessed: true,
-    skip_preprocessed_apk_checks: true,
     privileged: true,
     product_specific: true,
     dex_preopt: { enabled: false },
@@ -152,8 +157,7 @@ android_app_import {
 android_app_import {
     name: "MicrogCompanion",
     apk: "MicrogCompanion.apk",
-    // Installed byte for byte: by default the build uncompresses a priv-app's dex files, which
-    // breaks microG's signature (v2 scheme), and Android then rejects the APK.
+    // No JNI libraries, so nothing to uncompress: installed byte for byte, v2 signature intact.
     presigned: true,
     preprocessed: true,
     skip_preprocessed_apk_checks: true,

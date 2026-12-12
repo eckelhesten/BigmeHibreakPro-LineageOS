@@ -1,0 +1,781 @@
+From ba20c8305f8eade3451b6987c5787c4561152315 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Sat, 12 Dec 2026 19:10:51 +0100
+Subject: [PATCH] SystemUI: cache EinkWeatherIcon metrics/paints, consolidate
+ EinkFlags, and fix comments
+
+---
+ .../shared/clocks/DefaultClockController.kt   |  4 +-
+ .../clocks/FlexClockTextViewController.kt     |  4 +-
+ .../clocks/FlexClockViewGroupController.kt    |  7 +-
+ .../android/keyguard/ClockEventController.kt  | 14 +--
+ .../impl/SystemUIApplicationImpl.java         |  3 +-
+ .../brightness/ui/compose/BrightnessSlider.kt |  4 +-
+ .../systemui/doze/EinkDozeScreenOff.java      |  4 +-
+ .../systemui/doze/util/BurnInHelper.kt        |  3 +-
+ .../GlobalActionsDialogLite.java              |  4 +-
+ .../KeyguardTransitionRepository.kt           |  3 +-
+ .../qs/panels/ui/compose/infinitegrid/Tile.kt |  4 +-
+ .../com/android/systemui/shade/EinkFlags.java | 40 +++++++++
+ .../systemui/shade/EinkSleepScreen.java       |  2 +-
+ .../systemui/shade/EinkWeatherIcon.java       | 85 +++++++++++--------
+ .../KeyguardIndicationController.java         |  4 +-
+ .../systemui/statusbar/LightRevealScrim.kt    |  4 +-
+ .../systemui/statusbar/StatusBarIconView.java |  4 +-
+ .../StatusBarStateControllerImpl.java         |  5 +-
+ .../NotificationIconContainerViewBinder.kt    | 13 +--
+ .../stack/NotificationStackScrollLayout.java  |  5 +-
+ .../phone/KeyguardStatusBarView.java          | 17 +---
+ .../systemui/statusbar/phone/ScrimState.java  |  4 +-
+ .../battery/shared/ui/BatteryColors.kt        |  4 +-
+ .../theme/ThemeOverlayController.java         |  4 +-
+ .../ImageWallpaperColorExtractor.java         | 10 +--
+ 25 files changed, 148 insertions(+), 107 deletions(-)
+ create mode 100644 packages/SystemUI/src/com/android/systemui/shade/EinkFlags.java
+
+diff --git a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/DefaultClockController.kt b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/DefaultClockController.kt
+index 4e08dda0..84782a3a 100644
+--- a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/DefaultClockController.kt
++++ b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/DefaultClockController.kt
+@@ -178,7 +178,7 @@ class DefaultClockController(
+         open fun recomputePadding(targetRegion: Rect?) {}
+ 
+         private fun getAodColor(): Int {
+-            if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) {
++            if (EINK_PALETTE) {
+                 return currentColor
+             }
+             return if (ambientAod()) {
+@@ -329,5 +329,7 @@ class DefaultClockController(
+     companion object {
+         @VisibleForTesting const val DOZE_COLOR = Color.WHITE
+         private const val FORMAT_NUMBER = 1234567890
++        private val EINK_PALETTE =
++            android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
+     }
+ }
+diff --git a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockTextViewController.kt b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockTextViewController.kt
+index 67e5cbb0..828f3106 100644
+--- a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockTextViewController.kt
++++ b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockTextViewController.kt
+@@ -201,7 +201,7 @@ open class FlexClockTextViewController(
+                     lockscreenColor = theme.getDefaultColor(clockCtx.context),
+                     // E-ink sleep screen: the wallpaper stays, so the clock keeps its colour.
+                     aodColor =
+-                        if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false))
++                        if (EINK_PALETTE)
+                             theme.getDefaultColor(clockCtx.context)
+                         else theme.getAodColor(clockCtx.context),
+                 )
+@@ -215,5 +215,7 @@ open class FlexClockTextViewController(
+ 
+     companion object {
+         private val TAG = FlexClockTextViewController::class.simpleName!!
++        private val EINK_PALETTE =
++            android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
+     }
+ }
+diff --git a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockViewGroupController.kt b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockViewGroupController.kt
+index becf2cd6..9d2519a9 100644
+--- a/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockViewGroupController.kt
++++ b/packages/SystemUI/customization/src/com/android/systemui/shared/clocks/FlexClockViewGroupController.kt
+@@ -184,7 +184,7 @@ class FlexClockViewGroupController(private val clockCtx: ClockContext) : FlexClo
+                     lockscreenColor = theme.getDefaultColor(clockCtx.context),
+                     // E-ink sleep screen: the wallpaper stays, so the clock keeps its colour.
+                     aodColor =
+-                        if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false))
++                        if (EINK_PALETTE)
+                             theme.getDefaultColor(clockCtx.context)
+                         else theme.getAodColor(clockCtx.context),
+                 )
+@@ -204,4 +204,9 @@ class FlexClockViewGroupController(private val clockCtx: ClockContext) : FlexClo
+             hasCustomWeatherDataDisplay = false,
+             hasCustomPositionUpdatedAnimation = true,
+         )
++
++    companion object {
++        private val EINK_PALETTE =
++            android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++    }
+ }
+diff --git a/packages/SystemUI/src/com/android/keyguard/ClockEventController.kt b/packages/SystemUI/src/com/android/keyguard/ClockEventController.kt
+index 930789c6..fb3bddbb 100644
+--- a/packages/SystemUI/src/com/android/keyguard/ClockEventController.kt
++++ b/packages/SystemUI/src/com/android/keyguard/ClockEventController.kt
+@@ -68,6 +68,7 @@ import com.android.systemui.plugins.keyguard.ui.clocks.TimeFormatKind
+ import com.android.systemui.res.R as SysuiR
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag
+ import com.android.systemui.settings.UserTracker
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.shared.regionsampling.RegionSampler
+ import com.android.systemui.statusbar.policy.BatteryController
+ import com.android.systemui.statusbar.policy.BatteryController.BatteryStateChangeCallback
+@@ -260,19 +261,10 @@ constructor(
+ 
+     private fun updateColors() {
+         val isDarkTheme = isDarkTheme()
+-        if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) {
++        if (EinkFlags.PALETTE) {
+             // E-ink: pure black on a light lock wallpaper, white on a dark one, decided by the
+             // lock wallpaper's dark-text hint (ImageWallpaperColorExtractor's e-ink rule).
+-            // The current user's wallpaper: SystemUI itself runs as the system user.
+-            val wm = context.getSystemService(android.app.WallpaperManager::class.java)
+-            val user = android.app.ActivityManager.getCurrentUser()
+-            val colors =
+-                wm?.getWallpaperColors(android.app.WallpaperManager.FLAG_LOCK, user)
+-                    ?: wm?.getWallpaperColors(android.app.WallpaperManager.FLAG_SYSTEM, user)
+-            val isDark =
+-                colors?.let {
+-                    (it.colorHints and android.app.WallpaperColors.HINT_SUPPORTS_DARK_TEXT) == 0
+-                } ?: isDarkTheme
++            val isDark = EinkFlags.lockWallpaperSupportsDarkText(context)?.let { !it } ?: isDarkTheme
+             val color = if (isDark) android.graphics.Color.WHITE else android.graphics.Color.BLACK
+             clock?.run {
+                 smallClock.updateTheme { it.copy(isDarkTheme = isDark, seedColor = color) }
+diff --git a/packages/SystemUI/src/com/android/systemui/application/impl/SystemUIApplicationImpl.java b/packages/SystemUI/src/com/android/systemui/application/impl/SystemUIApplicationImpl.java
+index 6f5630a1..0c624ce2 100644
+--- a/packages/SystemUI/src/com/android/systemui/application/impl/SystemUIApplicationImpl.java
++++ b/packages/SystemUI/src/com/android/systemui/application/impl/SystemUIApplicationImpl.java
+@@ -53,6 +53,7 @@ import com.android.systemui.dagger.SysUIComponent;
+ import com.android.systemui.dump.DumpManager;
+ import com.android.systemui.process.ProcessWrapper;
+ import com.android.systemui.res.R;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.phone.ConfigurationForwarder;
+ import com.android.systemui.util.NotificationChannels;
+ import com.android.wm.shell.dagger.HasWMComponent;
+@@ -103,7 +104,7 @@ public class SystemUIApplicationImpl extends SystemUIApplication implements
+     private static ValueAnimator.DurationScaleChangeListener sEinkNoAnimations;
+ 
+     private static void disableAnimationsOnEink() {
+-        if (!SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++        if (!EinkFlags.PALETTE
+                 || SystemProperties.getBoolean("debug.sysui.eink_animations", true)) {
+             return;
+         }
+diff --git a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+index 5c092478..b8be9175 100644
+--- a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
++++ b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+@@ -106,6 +106,7 @@ import com.android.compose.theme.LocalAndroidColorScheme
+ import com.android.compose.ui.graphics.drawInOverlay
+ import com.android.systemui.biometrics.Utils.toBitmap
+ import com.android.systemui.brightness.shared.model.GammaBrightness
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.brightness.ui.compose.AnimationSpecs.IconAppearSpec
+ import com.android.systemui.brightness.ui.compose.AnimationSpecs.IconDisappearSpec
+ import com.android.systemui.brightness.ui.compose.Dimensions.IconPadding
+@@ -634,8 +635,7 @@ private suspend fun Animatable<Float, AnimationVector1D>.disappear() =
+     animateTo(targetValue = 0f, animationSpec = IconDisappearSpec)
+ 
+ /** E-ink panels (debug.sysui.eink_palette=1): outline the slider track. */
+-private val EINK_SLIDER_OUTLINE: Boolean =
+-    android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++private val EINK_SLIDER_OUTLINE: Boolean = EinkFlags.PALETTE
+ private val EinkSliderOutlineWidth = 2.dp
+ 
+ @VisibleForTesting
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/EinkDozeScreenOff.java b/packages/SystemUI/src/com/android/systemui/doze/EinkDozeScreenOff.java
+index 56baefb7..16fe8afa 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/EinkDozeScreenOff.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/EinkDozeScreenOff.java
+@@ -24,7 +24,7 @@ import com.android.systemui.util.wakelock.WakeLock;
+  * (cmdq_wake_lock) and the SoC never suspends: about 40 mAh an hour with nothing to do. An e-ink
+  * panel keeps its picture with the display off, so the always-on display does not need it on:
+  * once the sleep screen is on the panel the display goes off, and each minute tick or
+- * notification icon change turns it on briefly (in the always-on Normal DU mode, without a full
++ * notification icon change turns it on briefly (in the always-on Default (FAST) mode, without a full
+  * panel refresh) and off again after that update.
+  *
+  * Tuning without a build (read when dozing starts), debug.sysui.eink_sleep.*:
+@@ -132,7 +132,7 @@ public final class EinkDozeScreenOff {
+     /**
+      * A sleep-screen update (minute tick or notification icon change) while dozing; any thread.
+      * Brings the display back to its always-on state briefly so the panel gets the non-flashing
+-     * Normal (DU) update, then turns it off again after {@code tick_ms}.
++     * Default (FAST) update, then turns it off again after {@code tick_ms}.
+      */
+     public static void requestUpdate() {
+         EinkDozeScreenOff instance = sInstance;
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/util/BurnInHelper.kt b/packages/SystemUI/src/com/android/systemui/doze/util/BurnInHelper.kt
+index f5de585f..c7a8998a 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/util/BurnInHelper.kt
++++ b/packages/SystemUI/src/com/android/systemui/doze/util/BurnInHelper.kt
+@@ -17,12 +17,13 @@
+ package com.android.systemui.doze.util
+ 
+ import android.util.MathUtils
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.shared.Flags
+ 
+ private const val MILLIS_PER_MINUTES = 1000 * 60f
+ 
+ /** E-ink panels can't burn in, and every shift would cost a panel refresh. */
+-private val EINK = android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++private val EINK = EinkFlags.PALETTE
+ private const val BURN_IN_PREVENTION_PERIOD_Y = 271f
+ private const val BURN_IN_PREVENTION_PERIOD_X = 43f
+ private const val BURN_IN_PREVENTION_PERIOD_SCALE = 181f
+diff --git a/packages/SystemUI/src/com/android/systemui/globalactions/GlobalActionsDialogLite.java b/packages/SystemUI/src/com/android/systemui/globalactions/GlobalActionsDialogLite.java
+index 4966c968..37563924 100644
+--- a/packages/SystemUI/src/com/android/systemui/globalactions/GlobalActionsDialogLite.java
++++ b/packages/SystemUI/src/com/android/systemui/globalactions/GlobalActionsDialogLite.java
+@@ -153,6 +153,7 @@ import com.android.systemui.plugins.GlobalActionsPanelPlugin;
+ import com.android.systemui.qs.flags.QsInCompose;
+ import com.android.systemui.scrim.ScrimDrawable;
+ import com.android.systemui.settings.UserTracker;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.shade.ShadeController;
+ import com.android.systemui.shade.ShadeDisplayAware;
+ import com.android.systemui.shade.shared.flag.ShadeWindowGoesAround;
+@@ -206,8 +207,7 @@ public class GlobalActionsDialogLite implements DialogInterface.OnDismissListene
+      * E-ink panels (debug.sysui.eink_palette=1): the menu and its buttons are as white as the
+      * screen behind them, and no dim layer sets them apart, so they get a solid outline.
+      */
+-    private static final boolean EINK_OUTLINES =
+-            SystemProperties.getBoolean("debug.sysui.eink_palette", false);
++    private static final boolean EINK_OUTLINES = EinkFlags.PALETTE;
+ 
+     /** Outlines a view's shape background, without a tint, which would paint over the line. */
+     private static void einkOutline(View view) {
+diff --git a/packages/SystemUI/src/com/android/systemui/keyguard/data/repository/KeyguardTransitionRepository.kt b/packages/SystemUI/src/com/android/systemui/keyguard/data/repository/KeyguardTransitionRepository.kt
+index 94a04667..f7853ffa 100644
+--- a/packages/SystemUI/src/com/android/systemui/keyguard/data/repository/KeyguardTransitionRepository.kt
++++ b/packages/SystemUI/src/com/android/systemui/keyguard/data/repository/KeyguardTransitionRepository.kt
+@@ -35,6 +35,7 @@ import com.android.systemui.keyguard.shared.model.TransitionState
+ import com.android.systemui.keyguard.shared.model.TransitionStep
+ import com.android.systemui.keyguard.shared.transition.KeyguardTransitionAnimationCallback
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag
++import com.android.systemui.shade.EinkFlags
+ import java.util.UUID
+ import javax.inject.Inject
+ import kotlinx.coroutines.CoroutineDispatcher
+@@ -227,7 +228,7 @@ constructor(
+                 // E-ink: keyguard transitions (to and from the sleep screen, the lock screen, the
+                 // bouncer) jump to their end. Each animation frame would be a panel refresh, and
+                 // SurfaceFlinger holds the panel until the screen has settled.
+-                if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) {
++                if (EinkFlags.PALETTE) {
+                     animator.duration = 0
+                 }
+                 val updateListener = AnimatorUpdateListener { animation ->
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
+index 45431fb7..c549aa67 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
+@@ -108,6 +108,7 @@ import com.android.systemui.qs.tileimpl.QSTileImpl
+ import com.android.systemui.qs.ui.composable.QuickSettingsShade
+ import com.android.systemui.qs.ui.compose.borderOnFocus
+ import com.android.systemui.res.R
++import com.android.systemui.shade.EinkFlags
+ import kotlinx.coroutines.CoroutineScope
+ 
+ @Composable
+@@ -372,8 +373,7 @@ private fun TileExpandable(
+ }
+ 
+ /** E-ink panels (debug.sysui.eink_palette=1): outline every tile. */
+-private val EINK_TILE_OUTLINE: Boolean =
+-    android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++private val EINK_TILE_OUTLINE: Boolean = EinkFlags.PALETTE
+ private val EinkTileOutlineWidth = 2.dp
+ 
+ @Composable
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkFlags.java b/packages/SystemUI/src/com/android/systemui/shade/EinkFlags.java
+new file mode 100644
+index 00000000..ca67d56a
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkFlags.java
+@@ -0,0 +1,40 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package com.android.systemui.shade;
++
++import android.app.ActivityManager;
++import android.app.WallpaperColors;
++import android.app.WallpaperManager;
++import android.content.Context;
++import android.os.SystemProperties;
++
++import androidx.annotation.Nullable;
++
++/** Cached SystemUI flags and shared helpers for e-ink panels. */
++public final class EinkFlags {
++    public static final boolean PALETTE =
++            SystemProperties.getBoolean("debug.sysui.eink_palette", false);
++
++    private EinkFlags() {}
++
++    /**
++     * Whether the current user's lock wallpaper (falling back to the system wallpaper) supports
++     * dark text, or null if no wallpaper colors are available.
++     */
++    @Nullable
++    public static Boolean lockWallpaperSupportsDarkText(Context context) {
++        final WallpaperManager wm = context.getSystemService(WallpaperManager.class);
++        if (wm == null) return null;
++        // The current user's wallpaper: SystemUI itself runs as the system user.
++        final int user = ActivityManager.getCurrentUser();
++        WallpaperColors colors = wm.getWallpaperColors(WallpaperManager.FLAG_LOCK, user);
++        if (colors == null) {
++            colors = wm.getWallpaperColors(WallpaperManager.FLAG_SYSTEM, user);
++        }
++        if (colors == null) return null;
++        return (colors.getColorHints() & WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0;
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+index b58da00a..fbc26394 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkSleepScreen.java
+@@ -124,7 +124,7 @@ public final class EinkSleepScreen extends View implements StatusBarStateControl
+     /** The window's title, and so its layer's name in SurfaceFlinger (EinkMotion looks for it). */
+     public static final String WINDOW_TITLE = "EinkSleepScreen";
+     public static final boolean ENABLED =
+-            SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++            EinkFlags.PALETTE
+                     && SystemProperties.getBoolean("debug.sysui.eink_sleep", true);
+     private static final String FONT = "google-sans-flex";
+     private static final File CLOCK_FONT_FILE = new File("/product/fonts/GoogleSansFlex-Regular.ttf");
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java b/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
+index d0354256..4a911887 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
++++ b/packages/SystemUI/src/com/android/systemui/shade/EinkWeatherIcon.java
+@@ -35,15 +35,51 @@ final class EinkWeatherIcon {
+     private static final class CachedIcon {
+         final List<Path> paths;
+         final List<Integer> modes;
+-        final RectF bare;
++        final float strokeUnits;
++        final RectF ink;
++        final float aspect;
+ 
+-        CachedIcon(List<Path> paths, List<Integer> modes, RectF bare) {
++        CachedIcon(List<Path> paths, List<Integer> modes) {
+             this.paths = paths;
+             this.modes = modes;
+-            this.bare = bare;
++            // Ink bounds in unit coordinates; strokes reach half their width beyond the path. The
++            // stroke is set in pixels, so size once without it and once with it.
++            RectF bare = inkBounds(paths, modes, 0f);
++            if (bare == null || bare.isEmpty()) {
++                this.strokeUnits = 0f;
++                this.ink = null;
++                this.aspect = 0f;
++            } else {
++                this.strokeUnits = STROKE_OF_HEIGHT
++                        / Math.min(1f / bare.height(), 1.3f / bare.width());
++                RectF bounded = inkBounds(paths, modes, this.strokeUnits);
++                if (bounded == null || bounded.isEmpty()) {
++                    this.ink = null;
++                    this.aspect = 0f;
++                } else {
++                    this.ink = bounded;
++                    this.aspect = bounded.width()
++                            * Math.min(1f / bounded.height(), 1.3f / bounded.width());
++                }
++            }
++        }
++    }
++
++    private static final class Paints {
++        final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
++        final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++        final Paint knockout = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++        Paints() {
++            stroke.setStyle(Paint.Style.STROKE);
++            stroke.setStrokeCap(Paint.Cap.ROUND);
++            stroke.setStrokeJoin(Paint.Join.ROUND);
++            fill.setStyle(Paint.Style.FILL);
++            knockout.setStyle(Paint.Style.FILL);
+         }
+     }
+ 
++    private static final ThreadLocal<Paints> PAINTS = ThreadLocal.withInitial(Paints::new);
+     private static final Map<String, CachedIcon> CACHE = new HashMap<>();
+ 
+     private EinkWeatherIcon() {}
+@@ -58,7 +94,7 @@ final class EinkWeatherIcon {
+             build(kind, day, paths, modes);
+             // Bounded: every unknown kind gets an entry (drawn as a cloud).
+             if (CACHE.size() >= 64) CACHE.clear();
+-            cached = new CachedIcon(paths, modes, inkBounds(paths, modes, 0f));
++            cached = new CachedIcon(paths, modes);
+             CACHE.put(key, cached);
+             return cached;
+         }
+@@ -67,14 +103,7 @@ final class EinkWeatherIcon {
+     /** The width {@link #draw} takes for this icon at this height. */
+     static float width(String kind, boolean day, float height) {
+         if (height <= 0f) return 0f;
+-        CachedIcon icon = getIcon(kind, day);
+-        RectF bare = icon.bare;
+-        if (bare == null || bare.isEmpty()) return 0f;
+-        final float strokeUnits = height * STROKE_OF_HEIGHT
+-                / Math.min(height / bare.height(), height * 1.3f / bare.width());
+-        RectF ink = inkBounds(icon.paths, icon.modes, strokeUnits);
+-        if (ink == null || ink.isEmpty()) return 0f;
+-        return ink.width() * Math.min(height / ink.height(), height * 1.3f / ink.width());
++        return height * getIcon(kind, day).aspect;
+     }
+ 
+     /**
+@@ -85,31 +114,18 @@ final class EinkWeatherIcon {
+             float height, int fg, int bg) {
+         if (height <= 0f) return 0f;
+         CachedIcon icon = getIcon(kind, day);
+-        List<Path> paths = icon.paths;
+-        List<Integer> modes = icon.modes;
+-
+-        // Ink bounds in unit coordinates; strokes reach half their width beyond the path. The
+-        // stroke is set in pixels, so size once without it and once with it.
+-        RectF bare = icon.bare;
+-        if (bare == null || bare.isEmpty()) return 0f;
+-        final float strokeUnits = height * STROKE_OF_HEIGHT
+-                / Math.min(height / bare.height(), height * 1.3f / bare.width());
+-        RectF ink = inkBounds(paths, modes, strokeUnits);
++        RectF ink = icon.ink;
+         if (ink == null || ink.isEmpty()) return 0f;
+         final float scale = Math.min(height / ink.height(), height * 1.3f / ink.width());
+ 
+-        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+-        stroke.setStyle(Paint.Style.STROKE);
+-        stroke.setStrokeWidth(strokeUnits);
+-        stroke.setStrokeCap(Paint.Cap.ROUND);
+-        stroke.setStrokeJoin(Paint.Join.ROUND);
+-        stroke.setColor(fg);
+-        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+-        fill.setStyle(Paint.Style.FILL);
+-        fill.setColor(fg);
+-        Paint knockout = new Paint(fill);
+-        knockout.setColor(bg);
++        Paints paints = PAINTS.get();
++        paints.stroke.setStrokeWidth(icon.strokeUnits);
++        paints.stroke.setColor(fg);
++        paints.fill.setColor(fg);
++        paints.knockout.setColor(bg);
+ 
++        List<Path> paths = icon.paths;
++        List<Integer> modes = icon.modes;
+         canvas.save();
+         canvas.translate(left, centerY);
+         canvas.scale(scale, scale);
+@@ -117,7 +133,8 @@ final class EinkWeatherIcon {
+         for (int i = 0; i < paths.size(); i++) {
+             int mode = modes.get(i);
+             canvas.drawPath(paths.get(i),
+-                    mode == STROKED ? stroke : mode == FILLED ? fill : knockout);
++                    mode == STROKED ? paints.stroke
++                            : mode == FILLED ? paints.fill : paints.knockout);
+         }
+         canvas.restore();
+         return ink.width() * scale;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index 9ff5a8fc..5cef7e2a 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -116,6 +116,7 @@ import com.android.systemui.plugins.statusbar.StatusBarStateController;
+ import com.android.systemui.res.R;
+ import com.android.systemui.securelockdevice.domain.interactor.SecureLockDeviceInteractor;
+ import com.android.systemui.settings.UserTracker;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.phone.KeyguardBypassController;
+ import com.android.systemui.statusbar.phone.KeyguardIndicationTextView;
+ import com.android.systemui.statusbar.phone.StatusBarKeyguardViewManager;
+@@ -1139,8 +1140,7 @@ public class KeyguardIndicationController {
+                                 ? ColorStateList.valueOf(
+                                         mContext.getColor(R.color.misalignment_text_color))
+                                 // E-ink sleep screen: on the wallpaper, as on the lock screen.
+-                                : android.os.SystemProperties.getBoolean(
+-                                        "debug.sysui.eink_palette", false)
++                                : EinkFlags.PALETTE
+                                         ? getInitialTextColorState()
+                                         : ColorStateList.valueOf(Color.WHITE));
+                 if (mBiometricMessage != null && newIndication == mBiometricMessage) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/LightRevealScrim.kt b/packages/SystemUI/src/com/android/systemui/statusbar/LightRevealScrim.kt
+index 986e8583..4f7ef542 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/LightRevealScrim.kt
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/LightRevealScrim.kt
+@@ -19,6 +19,7 @@ import android.view.animation.PathInterpolator
+ import com.android.app.animation.Interpolators
+ import com.android.app.tracing.coroutines.TrackTracer
+ import com.android.keyguard.logging.ScrimLogger
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.shade.TouchLogger
+ import com.android.systemui.statusbar.LightRevealEffect.Companion.getPercentPastThreshold
+ import com.android.systemui.util.getColorWithAlpha
+@@ -287,8 +288,7 @@ data class PowerButtonReveal(
+ 
+ private const val TAG = "LightRevealScrim"
+ 
+-private val EINK_NO_REVEAL =
+-    android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++private val EINK_NO_REVEAL = EinkFlags.PALETTE
+ 
+ /**
+  * Scrim view that partially reveals the content underneath it using a [RadialGradient] with a
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
+index c1acff13..18661ba8 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarIconView.java
+@@ -61,6 +61,7 @@ import com.android.internal.statusbar.StatusBarIcon.Shape;
+ import com.android.internal.util.ContrastColorUtil;
+ import com.android.systemui.res.R;
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.notification.NotificationContentDescription;
+ import com.android.systemui.statusbar.notification.NotificationDozeHelper;
+ import com.android.systemui.statusbar.notification.NotificationUtils;
+@@ -184,8 +185,7 @@ public class StatusBarIconView extends AnimatedImageView implements StatusIconDi
+     private boolean mShowsConversation;
+     private float mDozeAmount;
+     /** E-ink: the sleep screen shows the wallpaper, so icons keep their colour while dozing. */
+-    private static final boolean EINK =
+-            android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false);
++    private static final boolean EINK = EinkFlags.PALETTE;
+     private final NotificationDozeHelper mDozer;
+ 
+     public StatusBarIconView(Context context, String slot, StatusBarNotification sbn) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarStateControllerImpl.java b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarStateControllerImpl.java
+index c9cc9d8b..33c3996f 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarStateControllerImpl.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/StatusBarStateControllerImpl.java
+@@ -54,6 +54,7 @@ import com.android.systemui.scene.domain.interactor.SceneInteractor;
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag;
+ import com.android.systemui.scene.shared.model.Overlays;
+ import com.android.systemui.scene.shared.model.Scenes;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.shade.domain.interactor.ShadeInteractor;
+ import com.android.systemui.statusbar.notification.stack.StackStateAnimator;
+ import com.android.systemui.statusbar.policy.CallbackController;
+@@ -457,8 +458,8 @@ public class StatusBarStateControllerImpl implements
+                 this, SET_DARK_AMOUNT_PROPERTY, mDozeAmountTarget);
+         darkAnimator.setInterpolator(Interpolators.LINEAR);
+         // E-ink: the doze amount jumps, see KeyguardTransitionRepository.
+-        darkAnimator.setDuration(android.os.SystemProperties.getBoolean(
+-                "debug.sysui.eink_palette", false) ? 0 : StackStateAnimator.ANIMATION_DURATION_WAKEUP);
++        darkAnimator.setDuration(
++                EinkFlags.PALETTE ? 0 : StackStateAnimator.ANIMATION_DURATION_WAKEUP);
+         darkAnimator.start();
+         return darkAnimator;
+     }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/icon/ui/viewbinder/NotificationIconContainerViewBinder.kt b/packages/SystemUI/src/com/android/systemui/statusbar/notification/icon/ui/viewbinder/NotificationIconContainerViewBinder.kt
+index 2202d8e0..2b3200cf 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/icon/ui/viewbinder/NotificationIconContainerViewBinder.kt
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/icon/ui/viewbinder/NotificationIconContainerViewBinder.kt
+@@ -31,6 +31,7 @@ import com.android.internal.util.ContrastColorUtil
+ import com.android.systemui.common.ui.ConfigurationState
+ import com.android.systemui.lifecycle.repeatWhenAttached
+ import com.android.systemui.res.R
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.statusbar.StatusBarIconView
+ import com.android.systemui.statusbar.headsup.shared.StatusBarNoHunBehavior
+ import com.android.systemui.statusbar.notification.collection.NotifPipeline
+@@ -369,16 +370,8 @@ object NotificationIconContainerViewBinder {
+      * on a dark one (its dark-text hint), as the keyguard status bar. Null when not e-ink.
+      */
+     private fun einkAodIconColor(context: android.content.Context): Int? {
+-        if (!android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) return null
+-        val wm = context.getSystemService(android.app.WallpaperManager::class.java) ?: return null
+-        // The current user's wallpaper: SystemUI itself runs as the system user.
+-        val user = android.app.ActivityManager.getCurrentUser()
+-        val colors =
+-            wm.getWallpaperColors(android.app.WallpaperManager.FLAG_LOCK, user)
+-                ?: wm.getWallpaperColors(android.app.WallpaperManager.FLAG_SYSTEM, user)
+-                ?: return null
+-        val darkText =
+-            (colors.colorHints and android.app.WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0
++        if (!EinkFlags.PALETTE) return null
++        val darkText = EinkFlags.lockWallpaperSupportsDarkText(context) ?: return null
+         return if (darkText) Color.BLACK else Color.WHITE
+     }
+     private const val TAG = "NotifIconContainerViewBinder"
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+index f3bbed09..360e70cc 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+@@ -60,7 +60,6 @@ import android.graphics.RenderNode;
+ import android.graphics.Shader;
+ import android.os.Bundle;
+ import android.os.SystemClock;
+-import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.util.AttributeSet;
+ import android.util.IndentingPrintWriter;
+@@ -99,6 +98,7 @@ import com.android.systemui.flags.Flags;
+ import com.android.systemui.qs.flags.QSComposeFragment;
+ import com.android.systemui.res.R;
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.shade.QSHeaderBoundsProvider;
+ import com.android.systemui.shade.TouchLogger;
+ import com.android.systemui.statusbar.NotificationShelf;
+@@ -271,8 +271,7 @@ public class NotificationStackScrollLayout
+      * animation. Heads-up notifications otherwise slide in on a spring, which the animator
+      * duration scale does not shorten, and every frame of it is a panel refresh.
+      */
+-    private static final boolean EINK_NO_ANIMATIONS =
+-            SystemProperties.getBoolean("debug.sysui.eink_palette", false);
++    private static final boolean EINK_NO_ANIMATIONS = EinkFlags.PALETTE;
+ 
+     // TODO(b/332732878): call setAnimationsEnabled with scene container enabled, then remove this
+     private boolean mAnimationsEnabled = SceneContainerFlag.isEnabled() && !EINK_NO_ANIMATIONS;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/KeyguardStatusBarView.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/KeyguardStatusBarView.java
+index b411120d..77899a53 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/KeyguardStatusBarView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/KeyguardStatusBarView.java
+@@ -47,6 +47,7 @@ import com.android.settingslib.Utils;
+ import com.android.systemui.battery.BatteryMeterView;
+ import com.android.systemui.plugins.DarkIconDispatcher.DarkReceiver;
+ import com.android.systemui.res.R;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.core.NewStatusBarIcons;
+ import com.android.systemui.statusbar.layout.StatusBarContentInsetsProvider;
+ import com.android.systemui.statusbar.phone.SysuiDarkIconDispatcher.DarkChange;
+@@ -475,21 +476,11 @@ public class KeyguardStatusBarView extends RelativeLayout {
+     private void updateIconsAndTextColors(TintedIconManager iconManager) {
+         @ColorInt int textColor = Utils.getColorAttrDefaultColor(mContext,
+                 R.attr.wallpaperTextColor);
+-        if (android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) {
++        if (EinkFlags.PALETTE) {
+             // E-ink: this view's theme doesn't follow the wallpaper, so take the lock wallpaper's
+             // dark-text hint (from the strip under the status bar, ImageWallpaperColorExtractor).
+-            android.app.WallpaperManager wm =
+-                    mContext.getSystemService(android.app.WallpaperManager.class);
+-            // The current user's wallpaper: SystemUI itself runs as the system user.
+-            final int user = android.app.ActivityManager.getCurrentUser();
+-            android.app.WallpaperColors colors = wm == null ? null
+-                    : wm.getWallpaperColors(android.app.WallpaperManager.FLAG_LOCK, user);
+-            if (colors == null && wm != null) {
+-                colors = wm.getWallpaperColors(android.app.WallpaperManager.FLAG_SYSTEM, user);
+-            }
+-            if (colors != null) {
+-                boolean darkText = (colors.getColorHints()
+-                        & android.app.WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0;
++            Boolean darkText = EinkFlags.lockWallpaperSupportsDarkText(mContext);
++            if (darkText != null) {
+                 textColor = darkText ? Color.BLACK : Color.WHITE;
+             }
+         }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+index 4f520809..5de62f02 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+@@ -25,6 +25,7 @@ import com.android.systemui.Flags;
+ import com.android.systemui.dock.DockManager;
+ import com.android.systemui.res.R;
+ import com.android.systemui.scrim.ScrimView;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.notification.stack.StackStateAnimator;
+ 
+ import kotlinx.coroutines.ExperimentalCoroutinesApi;
+@@ -264,8 +265,7 @@ public enum ScrimState {
+             mFrontTint = mBackgroundColor;
+             mFrontAlpha = (alwaysOnEnabled || isDocked || quickPickupEnabled)
+                     ? mAodFrontScrimAlpha : 1f;
+-            if (alwaysOnEnabled
+-                    && android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)) {
++            if (alwaysOnEnabled && EinkFlags.PALETTE) {
+                 // E-ink sleep screen: no black scrim and no blanking; the lock wallpaper and
+                 // the clock stay on the panel, which keeps them without power.
+                 mFrontAlpha = 0f;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/shared/ui/BatteryColors.kt b/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/shared/ui/BatteryColors.kt
+index ad19b93e..ba0b6dca 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/shared/ui/BatteryColors.kt
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/pipeline/battery/shared/ui/BatteryColors.kt
+@@ -17,6 +17,7 @@
+ package com.android.systemui.statusbar.pipeline.battery.shared.ui
+ 
+ import androidx.compose.ui.graphics.Color
++import com.android.systemui.shade.EinkFlags
+ import com.android.systemui.statusbar.pipeline.battery.shared.ui.BatteryColors.LightTheme.Charging
+ import com.android.systemui.statusbar.pipeline.battery.shared.ui.BatteryColors.LightTheme.Error
+ import com.android.systemui.statusbar.pipeline.battery.shared.ui.BatteryColors.LightTheme.PowerSave
+@@ -28,8 +29,7 @@ import com.android.systemui.statusbar.pipeline.battery.shared.ui.BatteryColors.L
+  */
+ object EinkBattery {
+     @JvmField
+-    val enabled: Boolean =
+-        android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false)
++    val enabled: Boolean = EinkFlags.PALETTE
+ }
+ 
+ sealed interface BatteryColors {
+diff --git a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
+index 3797e4d4..67a5e45c 100644
+--- a/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
++++ b/packages/SystemUI/src/com/android/systemui/theme/ThemeOverlayController.java
+@@ -84,6 +84,7 @@ import com.android.systemui.keyguard.shared.model.KeyguardState;
+ import com.android.systemui.monet.ColorScheme;
+ import com.android.systemui.monet.DynamicColors;
+ import com.android.systemui.settings.UserTracker;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.statusbar.policy.DeviceProvisionedController;
+ import com.android.systemui.statusbar.policy.DeviceProvisionedController.DeviceProvisionedListener;
+ import com.android.systemui.user.utils.UserScopedService;
+@@ -762,8 +763,7 @@ public class ThemeOverlayController implements CoreStartable, Dumpable {
+      * Unknown names keep the generated colour.
+      */
+     static final class EinkPalette {
+-        private static final boolean ENABLED =
+-                android.os.SystemProperties.getBoolean("debug.sysui.eink_palette", false);
++        private static final boolean ENABLED = EinkFlags.PALETTE;
+         private static final int INK = 0xFF000000;
+         private static final int PAPER = 0xFFFEFEFE; // not 0xFFFFFFFF: that is -1, "unset" to apps
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/wallpapers/ImageWallpaperColorExtractor.java b/packages/SystemUI/src/com/android/systemui/wallpapers/ImageWallpaperColorExtractor.java
+index 68495eed..9915ad51 100644
+--- a/packages/SystemUI/src/com/android/systemui/wallpapers/ImageWallpaperColorExtractor.java
++++ b/packages/SystemUI/src/com/android/systemui/wallpapers/ImageWallpaperColorExtractor.java
+@@ -22,7 +22,6 @@ import android.graphics.Bitmap;
+ import android.graphics.Rect;
+ import android.graphics.Color;
+ import android.graphics.RectF;
+-import android.os.SystemProperties;
+ import android.os.Trace;
+ import android.util.ArraySet;
+ import android.util.Log;
+@@ -32,6 +31,7 @@ import androidx.annotation.NonNull;
+ import androidx.annotation.VisibleForTesting;
+ 
+ import com.android.systemui.dagger.qualifiers.LongRunning;
++import com.android.systemui.shade.EinkFlags;
+ import com.android.systemui.util.Assert;
+ 
+ import java.io.FileDescriptor;
+@@ -248,7 +248,7 @@ public class ImageWallpaperColorExtractor {
+     @VisibleForTesting
+     WallpaperColors getWallpaperColors(@NonNull Bitmap bitmap, float dimAmount) {
+         WallpaperColors colors = WallpaperColors.fromBitmap(bitmap, dimAmount);
+-        if (!isEinkPalette()) return colors;
++        if (!EinkFlags.PALETTE) return colors;
+         // E-ink: dark text (status bar icons, the launcher's top scrim) is decided by the strip
+         // under the status bar, not the whole picture; a bright sky over a dark subject keeps
+         // black icons. Only a really dark strip gets white ones.
+@@ -256,10 +256,6 @@ public class ImageWallpaperColorExtractor {
+         return withEinkDarkText(colors, meanLuminance(bitmap, h) * (1f - dim(dimAmount)));
+     }
+ 
+-    private static boolean isEinkPalette() {
+-        return SystemProperties.getBoolean("debug.sysui.eink_palette", false);
+-    }
+-
+     private static float dim(float dimAmount) {
+         return MathUtils.constrain(dimAmount, 0f, 1f);
+     }
+@@ -416,7 +412,7 @@ public class ImageWallpaperColorExtractor {
+         WallpaperColors colors = WallpaperColors.fromBitmap(colorImg);
+         // E-ink: the same rule for a region (the lock screen clock, widgets) as for the status
+         // bar: dark text unless the region is really dark.
+-        if (!isEinkPalette()) return colors;
++        if (!EinkFlags.PALETTE) return colors;
+         return withEinkDarkText(colors, meanLuminance(colorImg, colorImg.getHeight()));
+     }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

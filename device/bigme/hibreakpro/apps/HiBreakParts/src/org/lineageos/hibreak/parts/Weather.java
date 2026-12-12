@@ -216,45 +216,48 @@ final class Weather {
         Settings.System.putString(cr, Keys.SLEEP_WEATHER_DATA, String.join(";", f));
     }
 
+    private enum Wmo {
+        CLEAR("clear", R.string.weather_clear),
+        PARTLY("partly", R.string.weather_partly_cloudy),
+        CLOUDY("cloudy", R.string.weather_cloudy),
+        FOG("fog", R.string.weather_fog),
+        DRIZZLE("drizzle", R.string.weather_drizzle),
+        RAIN("rain", R.string.weather_rain),
+        SHOWERS("rain", R.string.weather_showers),
+        SNOW("snow", R.string.weather_snow),
+        THUNDER("thunder", R.string.weather_thunderstorm);
+
+        final String kind;
+        final int label;
+
+        Wmo(String kind, int label) {
+            this.kind = kind;
+            this.label = label;
+        }
+
+        static Wmo of(int code) {
+            if (code == 0 || code == 1) return CLEAR;
+            if (code == 2) return PARTLY;
+            if (code == 3) return CLOUDY;
+            if (code == 45 || code == 48) return FOG;
+            if (code >= 51 && code <= 57) return DRIZZLE;
+            if (code >= 61 && code <= 67) return RAIN;
+            if (code >= 80 && code <= 82) return SHOWERS;
+            if ((code >= 71 && code <= 77) || code == 85 || code == 86) return SNOW;
+            if (code >= 95) return THUNDER;
+            return CLOUDY;
+        }
+    }
+
     /** A word or two for the weather, in the phone's language. */
     static String condition(Context context, int code) {
-        final int res;
-        if (code == 0 || code == 1) {
-            res = R.string.weather_clear;
-        } else if (code == 2) {
-            res = R.string.weather_partly_cloudy;
-        } else if (code == 3) {
-            res = R.string.weather_cloudy;
-        } else if (code == 45 || code == 48) {
-            res = R.string.weather_fog;
-        } else if (code >= 51 && code <= 57) {
-            res = R.string.weather_drizzle;
-        } else if (code >= 61 && code <= 67) {
-            res = R.string.weather_rain;
-        } else if (code >= 80 && code <= 82) {
-            res = R.string.weather_showers;
-        } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) {
-            res = R.string.weather_snow;
-        } else if (code >= 95) {
-            res = R.string.weather_thunderstorm;
-        } else {
-            res = R.string.weather_cloudy;
-        }
         // No field separators in the stored line.
-        return context.getString(res).replace(';', ',');
+        return context.getString(Wmo.of(code).label).replace(';', ',');
     }
 
     /** WMO weather code (Open-Meteo weather_code) to the sleep screen's icon kinds. */
     static String kind(int code) {
-        if (code == 0 || code == 1) return "clear";
-        if (code == 2) return "partly";
-        if (code == 3) return "cloudy";
-        if (code == 45 || code == 48) return "fog";
-        if (code >= 51 && code <= 57) return "drizzle";
-        if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "rain";
-        if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "snow";
-        if (code >= 95) return "thunder";
-        return "cloudy";
+        return Wmo.of(code).kind;
     }
 
     private static String get(String url, AtomicBoolean cancelled,

@@ -29,8 +29,9 @@ import android.view.Display;
 
 import com.android.settingslib.display.BrightnessUtils;
 
-import java.io.FileWriter;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Mirrors the default display's brightness onto the LM3630A front light.
@@ -442,8 +443,8 @@ class FrontLightController implements DisplayManager.DisplayListener, SensorEven
     }
 
     private static boolean write(String path, int value) {
-        try (FileWriter w = new FileWriter(path)) {
-            w.write(Integer.toString(value));
+        try (FileOutputStream os = new FileOutputStream(path)) {
+            os.write(Integer.toString(value).getBytes(StandardCharsets.US_ASCII));
             return true;
         } catch (IOException e) {
             Log.e(TAG, "write " + path + " failed", e);

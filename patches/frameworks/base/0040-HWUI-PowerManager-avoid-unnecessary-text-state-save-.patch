@@ -1,0 +1,85 @@
+From 9c6a3066400942d4d1f69932e32572b448df37b9 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Sat, 12 Dec 2026 19:02:27 +0100
+Subject: [PATCH] HWUI/PowerManager: avoid unnecessary text state save and move
+ transitionBoost off mLock
+
+---
+ libs/hwui/hwui/DrawTextFunctor.h               | 18 ++++++++++++------
+ .../server/power/PowerManagerService.java      |  9 ++++++---
+ 2 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/libs/hwui/hwui/DrawTextFunctor.h b/libs/hwui/hwui/DrawTextFunctor.h
+index ec22e7e5..80312617 100644
+--- a/libs/hwui/hwui/DrawTextFunctor.h
++++ b/libs/hwui/hwui/DrawTextFunctor.h
+@@ -262,13 +262,19 @@ public:
+             // (No CC_UNLIKELY: on an e-ink device this is every text run.) Drawn with the run's
+             // own paint, changed for the draw and put back right after: no copy of the paint per
+             // run, and the underline below is measured as before.
+-            const SkColor4f color = paint.getColor4f();
+-            const EinkFontState font = EinkFontState::of(paint.getSkFont());
+-            if (einkColor) paint.setColor(*einkColor);
+-            if (einkGlyphs > 0) applyEinkGlyphs(&paint, einkGlyphs);
++            SkColor4f color{};
++            if (einkColor) {
++                color = paint.getColor4f();
++                paint.setColor(*einkColor);
++            }
++            EinkFontState font{};
++            if (einkGlyphs > 0) {
++                font = EinkFontState::of(paint.getSkFont());
++                applyEinkGlyphs(&paint, einkGlyphs);
++            }
+             canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
+-            paint.setColor(color);
+-            font.restore(&paint.getSkFont());
++            if (einkColor) paint.setColor(color);
++            if (einkGlyphs > 0) font.restore(&paint.getSkFont());
+         } else {
+             // standard draw path
+             canvas->drawGlyphs(glyphFunc, glyphCount, paint, x, y, totalAdvance);
+diff --git a/services/core/java/com/android/server/power/PowerManagerService.java b/services/core/java/com/android/server/power/PowerManagerService.java
+index 3d457296..256b81ea 100644
+--- a/services/core/java/com/android/server/power/PowerManagerService.java
++++ b/services/core/java/com/android/server/power/PowerManagerService.java
+@@ -385,6 +385,7 @@ public final class PowerManagerService extends SystemService
+             sendLaunchModeLocked(false, disabled);
+         }
+     };
++    private final Runnable mTransitionBoost = this::transitionBoost;
+     private final Injector mInjector;
+     private final PermissionCheckerWrapper mPermissionCheckerWrapper;
+     private final PowerPropertiesWrapper mPowerPropertiesWrapper;
+@@ -2483,7 +2484,7 @@ public final class PowerManagerService extends SystemService
+                 && powerGroup.getWakefulnessLocked() != WAKEFULNESS_AWAKE;
+         powerGroup.wakeUpLocked(eventTime, reason, details, uid, opPackageName, opUid,
+                 LatencyTracker.getInstance(mContext));
+-        if (boost) transitionBoost();
++        if (boost) mHandler.postAtFrontOfQueue(mTransitionBoost);
+     }
+ 
+     @VisibleForTesting
+@@ -2555,7 +2556,7 @@ public final class PowerManagerService extends SystemService
+ 
+         final boolean dozing =
+                 powerGroup.dozeLocked(eventTime, uid, reason, allowSleepToDozeTransition);
+-        if (dozing) transitionBoost();
++        if (dozing) mHandler.postAtFrontOfQueue(mTransitionBoost);
+         return dozing;
+     }
+ 
+@@ -2572,7 +2573,9 @@ public final class PowerManagerService extends SystemService
+         }
+ 
+         final boolean asleep = powerGroup.sleepLocked(eventTime, uid, reason);
+-        if (asleep && powerGroup.getGroupId() == Display.DEFAULT_DISPLAY_GROUP) transitionBoost();
++        if (asleep && powerGroup.getGroupId() == Display.DEFAULT_DISPLAY_GROUP) {
++            mHandler.postAtFrontOfQueue(mTransitionBoost);
++        }
+         return asleep;
+     }
+ 
+-- 
+2.50.1 (Apple Git-155)
+

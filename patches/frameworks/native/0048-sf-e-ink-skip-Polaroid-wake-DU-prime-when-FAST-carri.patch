@@ -1,0 +1,50 @@
+From 6504bad94ab1767548e0f441eccd4433200b94c9 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sat, 12 Dec 2026 21:23:15 +0100
+Subject: [PATCH] sf: e-ink: skip Polaroid wake DU prime when FAST carries
+ non-matching dither
+
+A Polaroid wake/unlock GC16 gets dither=3 from the composer (sleep's HD cleared g_last_dither_type to 0). With FAST carrying dither type 5 (0xa00000b3, native 0044), post-wake A2 swipes no longer match GC16's dither=3 in the kernel's need_dither_again() and start immediately (~3-5 ms, measured 2026-12-12). Firing the 700 ms DU prime after a Polaroid wake instead fed the wake GC16's (photo -> awake) index buffer into sw_calc_clean_du_slow_5bit, pulsing 0x15e/0x1de in the dark areas of the sleep photo and imprinting a faint ghost onto the clean home screen once dither=5 stopped the anti-flicker recommit from running 0x84 GU16. Only schedule the wake GC16 prime when A2 still carries dither 0 or 3; manual GC16 priming in forceWatcherLoop() is unchanged.
+---
+ .../DisplayHardware/EinkMotion.cpp            | 25 +++++++++++++++----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 9fc0748..145758e 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -1156,11 +1156,26 @@ void EinkMotion::threadLoop() {
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "",
+                   intoPage ? ", into the page" : "");
+             if (!mFreezeForSleep) {
+-                noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
+-                // A wake or unlock shown in GC16 (after the Polaroid sleep screen): the same DU
+-                // as after a manual GC16, or the next swipe would be the kernel's first A2 after
+-                // a GC16 and start ~390 ms late (measured, scripts/dev/wake-lag.sh).
+-                if ((mArmedShow & 0xffffu) == 4u && mConfig.prime > 0) {
++                const uint32_t awakeMode = readMode();
++                noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : awakeMode, now);
++                // A wake or unlock GC16 over the Polaroid sleep screen gets dither=3 (sleep's HD
++                // cleared g_last_dither_type to 0). The kernel's need_dither_again() only stalls an
++                // A2 update whose dither matches that GC16's (3): with FAST carrying dither type 5
++                // (0xa00000b3, native 0044), the first post-wake swipe starts immediately (~3-5 ms,
++                // measured 2026-12-12). Firing a DU prime here instead feeds the wake GC16's
++                // (photo -> awake) index buffer into sw_calc_clean_du_slow_5bit, driving active
++                // white-cleanup pulses (0x15e/0x1de) on pixels where the photo was dark and
++                // imprinting a faint ghost of the sleep photo onto the clean awake screen (and with
++                // dither=5, HWC's anti-flicker recommit no longer triggers 0x84 GU16 to erase it).
++                // Only prime when the A2 mode still carries dither 0 or 3 (e.g. plain 0xb3).
++                const auto a2MatchesWakeGc16 = [](uint32_t m) {
++                    const uint32_t low = m & 0xffu;
++                    if (low != 0xb3u && low != 0x10u && low != 0x11u) return false;
++                    const uint32_t d = m >> 29;
++                    return d == 0u || d == 3u;
++                };
++                if ((mArmedShow & 0xffffu) == 4u && mConfig.prime > 0 &&
++                    (a2MatchesWakeGc16(awakeMode) || a2MatchesWakeGc16(mConfig.fastMode))) {
+                     mPrimeFrom = now;
+                     mPrimeAt = now + mConfig.prime;
+                 }
+-- 
+2.50.1 (Apple Git-155)
+

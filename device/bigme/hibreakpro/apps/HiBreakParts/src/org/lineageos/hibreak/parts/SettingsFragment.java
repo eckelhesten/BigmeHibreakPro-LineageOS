@@ -13,7 +13,6 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.os.UserHandle;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -29,14 +28,14 @@ import androidx.preference.SwitchPreferenceCompat;
 
 public class SettingsFragment extends PreferenceFragmentCompat {
     private static final String[] KEY_PREFS = {"key_f1", "key_f2"};
-    private static final long WARMTH_WRITE_INTERVAL_MS = 80;
     private static final Uri WARMTH_URI = Settings.System.getUriFor(Keys.FRONTLIGHT_WARMTH);
+    private static final String STATE_PHOTO_FOR_STYLE = "photo_for_style";
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private SystemSettingsStore mStore;
-    private int mPendingWarmth = -1;
-    private long mLastWarmthWrite;
-    private final Runnable mWriteWarmth = this::flushWarmth;
+    private final WarmthThrottle mWarmth = new WarmthThrottle(mHandler, v -> {
+        if (isAdded()) mStore.putInt("frontlight_warmth", v);
+    });
     /** A picked photo is being read (SleepPhoto.importPicked, off the main thread). */
     private boolean mPreparingPhoto;
     /** Style Photo was chosen without a photo: Photo once one is picked, Clock if cancelled. */
@@ -63,6 +62,9 @@ public class SettingsFragment extends PreferenceFragmentCompat {
 
     @Override
     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
+        if (savedInstanceState != null) {
+            mPhotoForStyle = savedInstanceState.getBoolean(STATE_PHOTO_FOR_STYLE, false);
+        }
         mStore = new SystemSettingsStore(requireContext());
         getPreferenceManager().setPreferenceDataStore(mStore);
         setPreferencesFromResource(R.xml.settings, rootKey);
@@ -70,7 +72,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
         SeekBarPreference warmth = findPreference("frontlight_warmth");
         if (warmth != null) {
             warmth.setOnPreferenceChangeListener((p, value) -> {
-                scheduleWarmth((Integer) value);
+                mWarmth.schedule((Integer) value);
                 return true;
             });
         }
@@ -108,6 +110,12 @@ public class SettingsFragment extends PreferenceFragmentCompat {
     }
 
     @Override
+    public void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_PHOTO_FOR_STYLE, mPhotoForStyle);
+    }
+
+    @Override
     public void onStart() {
         super.onStart();
         for (String key : new String[] {Keys.EINK_PROFILE, Keys.FRONTLIGHT_ENABLED,
@@ -128,39 +136,16 @@ public class SettingsFragment extends PreferenceFragmentCompat {
 
     @Override
     public void onPause() {
-        flushWarmthNow();
+        mWarmth.flush();
         super.onPause();
     }
 
     @Override
     public void onStop() {
-        flushWarmthNow();
+        mWarmth.flush();
         // Both resolvers share the observer's registrations (one content service).
         requireContext().getContentResolver().unregisterContentObserver(mObserver);
         super.onStop();
-    }
-
-    private void scheduleWarmth(int value) {
-        mPendingWarmth = Math.max(0, Math.min(100, value));
-        long wait = mLastWarmthWrite + WARMTH_WRITE_INTERVAL_MS - SystemClock.uptimeMillis();
-        mHandler.removeCallbacks(mWriteWarmth);
-        if (wait <= 0) {
-            flushWarmth();
-        } else {
-            mHandler.postDelayed(mWriteWarmth, wait);
-        }
-    }
-
-    private void flushWarmthNow() {
-        mHandler.removeCallbacks(mWriteWarmth);
-        flushWarmth();
-    }
-
-    private void flushWarmth() {
-        if (mPendingWarmth < 0 || !isAdded()) return;
-        mStore.putInt("frontlight_warmth", mPendingWarmth);
-        mPendingWarmth = -1;
-        mLastWarmthWrite = SystemClock.uptimeMillis();
     }
 
     private void sync() {
@@ -206,6 +191,8 @@ public class SettingsFragment extends PreferenceFragmentCompat {
         if (requireContext().getUserId() != UserHandle.USER_SYSTEM) {
             style.setVisible(false);
             photo.setVisible(false);
+            Preference adjust = findPreference("sleep_photo_adjust");
+            if (adjust != null) adjust.setVisible(false);
             return;
         }
         style.setSummaryProvider(ListPreference.SimpleSummaryProvider.getInstance());
@@ -304,7 +291,7 @@ public class SettingsFragment extends PreferenceFragmentCompat {
 
     private void syncWarmth() {
         SeekBarPreference warmth = findPreference("frontlight_warmth");
-        if (warmth != null && mPendingWarmth < 0) {
+        if (warmth != null && !mWarmth.hasPending()) {
             warmth.setValue(mStore.getInt("frontlight_warmth", Keys.DEFAULT_WARMTH));
         }
     }

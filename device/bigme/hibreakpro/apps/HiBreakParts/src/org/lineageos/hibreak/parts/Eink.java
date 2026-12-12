@@ -69,11 +69,17 @@ final class Eink {
      *  only with them the composer keeps whole-panel updates, the kernel's fast, self-cleaning
      *  path. Never write -1 (garbage waveform). */
     static final int READING_MODE = 0xB1;
-    private static final int[] PROFILE_MODE = {0xB3, READING_MODE};
+    /** FAST with dither type 5 (the kernel's "no dither") in the top three bits, which the
+     *  composer passes to the kernel. A2 is never dithered either way, but a GC16 takes over the
+     *  type of the update before it: after plain 0xB3 (type 3) a Reading page went out in 1 bit
+     *  (issue 18). The same value as SurfaceFlinger's FAST (frameworks/native 0044). Write it with
+     *  modeString: SurfaceFlinger doesn't parse negative mode values. */
+    static final int FAST_MODE = 0xA00000B3;
+    private static final int[] PROFILE_MODE = {FAST_MODE, READING_MODE};
     /** Modes Keys.EINK_READING_MODE may choose for Reading: HD or CLEAN. */
     private static final Set<Integer> READING_MODES = Set.of(0xB1, 0xB0);
     /** The bench's raw mode indexes (Keys.EINK_BENCH_MODE): Normal (DU), Clean, HD, Fast. */
-    private static final int[] BENCH_MODE = {0, 0xB0, 0xB1, 0xB3};
+    private static final int[] BENCH_MODE = {0, 0xB0, 0xB1, FAST_MODE};
     /** E-readers that use Reading unless the user picked something else for them. */
     static final Set<String> READING_APPS = Set.of(
             "com.amazon.kindle",
@@ -108,16 +114,26 @@ final class Eink {
         return PROFILE_MODE[profile == PROFILE_READING ? PROFILE_READING : PROFILE_DEFAULT];
     }
 
+    /** modeFor, with a pre-fetched Keys.EINK_READING_MODE value. */
+    static int modeFor(int profile, int readingMode) {
+        if (profile != PROFILE_READING) return modeFor(profile);
+        return READING_MODES.contains(readingMode) ? readingMode : READING_MODE;
+    }
+
     /** modeFor, with Reading's mode from Keys.EINK_READING_MODE when that holds a valid one. */
     static int modeFor(int profile, ContentResolver cr) {
         if (profile != PROFILE_READING) return modeFor(profile);
-        int mode = Settings.System.getInt(cr, Keys.EINK_READING_MODE, READING_MODE);
-        return READING_MODES.contains(mode) ? mode : READING_MODE;
+        return modeFor(profile, Settings.System.getInt(cr, Keys.EINK_READING_MODE, READING_MODE));
     }
 
     /** The bench's raw mode for an index, or -1 for none (back to the profiles). */
     static int benchMode(int index) {
         return (index >= 0 && index < BENCH_MODE.length) ? BENCH_MODE[index] : -1;
+    }
+
+    /** A mode as written to PROP_GLOBAL_MODE: unsigned, as SurfaceFlinger reads and writes it. */
+    static String modeString(int mode) {
+        return Integer.toUnsignedString(mode);
     }
 
     /** What an app runs in: its own choice, Reading for known e-readers, else the global one. */

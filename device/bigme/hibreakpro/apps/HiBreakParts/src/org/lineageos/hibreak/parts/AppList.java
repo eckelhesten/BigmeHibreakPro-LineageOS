@@ -3,17 +3,21 @@
  */
 package org.lineageos.hibreak.parts;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
 
+import androidx.fragment.app.Fragment;
+
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** Launchable apps, sorted by label. */
 final class AppList {
@@ -50,6 +54,22 @@ final class AppList {
         Collator collator = Collator.getInstance();
         apps.sort((a, b) -> collator.compare(a.label.toString(), b.label.toString()));
         return apps;
+    }
+
+    static void loadAsync(Fragment fragment, String threadName, Consumer<List<App>> onLoaded) {
+        Context appContext = fragment.requireContext().getApplicationContext();
+        new Thread(() -> {
+            List<App> apps = launchable(appContext);
+            Activity activity = fragment.getActivity();
+            if (activity == null) return;
+            activity.runOnUiThread(() -> {
+                if (!fragment.isAdded() || fragment.getContext() == null
+                        || activity.isFinishing() || activity.isDestroyed()) {
+                    return;
+                }
+                onLoaded.accept(apps);
+            });
+        }, threadName).start();
     }
 
     static CharSequence label(Context context, String pkg) {

@@ -13,6 +13,7 @@
 #                                              cloning: upstream-watch compares it between weeks
 #   LINEAGE_BRANCH=lineage-23.2                manifest branch (default lineage-23.2)
 #   STRICT=1                                   also fail when a patch only applies by 3-way merge
+#   JOBS=6                                     parallel jobs for --state and repo checks (default 6)
 #   WORK=dir                                   clone into dir (default: a temporary directory)
 #
 # Per patch it reports ok, 3way (applies, but only by merging: the context moved, refresh it
@@ -25,6 +26,8 @@ repo_root="$(cd "$here/../.." && pwd)"
 patches="$repo_root/patches"
 branch="${LINEAGE_BRANCH:-lineage-23.2}"
 manifest_url="https://github.com/LineageOS/android"
+jobs="${JOBS:-6}"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "invalid JOBS='$jobs'" >&2; exit 2; }
 
 series_paths() {
   find "$patches" -name '*.patch' -exec dirname {} \; | sed "s|^$patches/||" | sort -u
@@ -99,28 +102,58 @@ case "${1:-}" in
     state="manifest=${manifest_sha:0:12};"
     resolved="$({ series_paths; printf '%s\n' "$@"; } | sort -u | resolve)"
     [[ -n "$resolved" ]] || { echo "resolved manifest list is empty" >&2; exit 1; }
+    state_work="$(mktemp -d)"
+    trap 'rm -rf "$state_work"' EXIT
+    state_rc=0
+    idx=0
+    pids=()
     while read -r path url rev; do
       [[ -n "$path" ]] || continue
       [[ "$url" != - ]] || { echo "not in the manifest: $path" >&2; exit 1; }
-      if [[ "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
-        line="$(printf '%s' "$rev" | tr 'A-F' 'a-f')"
-      else
-        line="$(git ls-remote "$url" "refs/heads/$rev" "refs/tags/$rev" | head -1)"
-        [[ "$line" =~ ^[0-9a-f]{40} ]] || { echo "cannot read $url $rev" >&2; exit 1; }
+      i=$idx
+      idx=$((idx + 1))
+      (
+        if [[ "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          line="$(printf '%s' "$rev" | tr 'A-F' 'a-f')"
+        else
+          line="$(git ls-remote "$url" "refs/heads/$rev" "refs/tags/$rev" | sed -n '1p')" || line=""
+          if ! [[ "$line" =~ ^[0-9a-f]{40} ]]; then
+            echo "cannot read $url $rev" >&2
+            exit 1
+          fi
+        fi
+        printf '%s=%s;' "$path" "${line:0:12}" > "$state_work/$i.part"
+      ) &
+      pids+=("$!")
+      if (( ${#pids[@]} >= jobs )); then
+        for pid in "${pids[@]}"; do
+          wait "$pid" || state_rc=1
+        done
+        pids=()
       fi
-      state+="$path=${line:0:12};"
     done <<<"$resolved"
+    if (( ${#pids[@]} > 0 )); then
+      for pid in "${pids[@]}"; do
+        wait "$pid" || state_rc=1
+      done
+    fi
+    (( state_rc == 0 )) || exit 1
+    for (( j=0; j<idx; j++ )); do
+      state+="$(cat "$state_work/$j.part")"
+    done
     echo "$state"
     exit
     ;;
 esac
 
+run_tmp="$(mktemp -d)"
 if [[ -n "${WORK:-}" ]]; then
   work="$WORK"
   mkdir -p "$work"
+  trap 'rm -rf "$run_tmp"' EXIT
 else
   work="$(mktemp -d)"
-  trap 'rm -rf "$work"' EXIT
+  trap 'rm -rf "$work" "$run_tmp"' EXIT
 fi
 
 rc=0
@@ -130,14 +163,16 @@ if (( rc > 1 )) || [[ -z "$resolved" ]]; then
   exit 1
 fi
 
-failed=0 merged=0 checked=0
-while read -r path url rev; do
-  [[ -n "$path" ]] || continue
-  checked=$((checked + 1))
+check_one() {
+  local idx=$1 path=$2 url=$3 rev=$4
+  local out_file="$run_tmp/$idx.out"
+  local status_file="$run_tmp/$idx.status"
+  local dir ok patch title out status="ok"
+
   if [[ "$url" == - ]]; then
-    echo "FAILED $path: not in LineageOS's manifest ($branch); is the patch directory right?"
-    failed=1
-    continue
+    echo "FAILED $path: not in LineageOS's manifest ($branch); is the patch directory right?" > "$out_file"
+    echo "failed" > "$status_file"
+    return 0
   fi
   dir="$work/${path//\//_}"
   if [[ -d "$dir/.git" ]]; then
@@ -156,34 +191,68 @@ while read -r path url rev; do
     fi
   fi
   if (( !ok )); then
-    echo "FAILED $path: cannot fetch $url ($rev)"
-    failed=1
-    continue
+    echo "FAILED $path: cannot fetch $url ($rev)" > "$out_file"
+    echo "failed" > "$status_file"
+    return 0
   fi
-  echo ">> $path ($url $rev $(git -C "$dir" rev-parse --short=12 HEAD))"
-  for patch in "$patches/$path"/*.patch; do
-    title="$(basename "$patch")"
-    if out="$(git -C "$dir" -c user.name=ci -c user.email=ci@localhost am --3way "$patch" 2>&1)"; then
-      if grep -q "Falling back to patching base and 3-way merge" <<<"$out"; then
-        echo "   3way   $title"
-        merged=1
+  {
+    echo ">> $path ($url $rev $(git -C "$dir" rev-parse --short=12 HEAD))"
+    for patch in "$patches/$path"/*.patch; do
+      title="$(basename "$patch")"
+      if out="$(git -C "$dir" -c user.name=ci -c user.email=ci@localhost am --3way "$patch" 2>&1)"; then
+        if grep -q "Falling back to patching base and 3-way merge" <<<"$out"; then
+          echo "   3way   $title"
+          status="3way"
+        else
+          echo "   ok     $title"
+        fi
       else
-        echo "   ok     $title"
+        echo "   FAILED $title"
+        { grep -v -e "^ *$" -e "^hint:" <<<"$out" | head -20 | sed 's/^/          /'; } || true
+        git -C "$dir" am --abort >/dev/null 2>&1 || true
+        status="failed"
+        break   # the rest of the series builds on this patch
       fi
-    else
-      echo "   FAILED $title"
-      grep -v -e "^ *$" -e "^hint:" <<<"$out" | head -20 | sed 's/^/          /'
-      git -C "$dir" am --abort >/dev/null 2>&1 || true
-      failed=1
-      break   # the rest of the series builds on this patch
-    fi
-  done
+    done
+  } > "$out_file"
+  echo "$status" > "$status_file"
+}
+
+checked=0
+pids=()
+while read -r path url rev; do
+  [[ -n "$path" ]] || continue
+  check_one "$checked" "$path" "$url" "$rev" &
+  pids+=("$!")
+  checked=$((checked + 1))
+  if (( ${#pids[@]} >= jobs )); then
+    for pid in "${pids[@]}"; do
+      wait "$pid" || true
+    done
+    pids=()
+  fi
 done <<<"$resolved"
+if (( ${#pids[@]} > 0 )); then
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+fi
 
 if (( checked == 0 )); then
   echo "FAILED: 0 patch series checked" >&2
   exit 1
 fi
+
+failed=0 merged=0
+for (( j=0; j<checked; j++ )); do
+  cat "$run_tmp/$j.out"
+  case "$(cat "$run_tmp/$j.status" 2>/dev/null || echo failed)" in
+    failed) failed=1 ;;
+    3way) merged=1 ;;
+    ok) ;;
+    *) failed=1 ;;
+  esac
+done
 
 echo
 if (( failed )); then

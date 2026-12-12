@@ -55,7 +55,11 @@ class EinkPolicy {
     private String mAppliedFastBand;
     private String mCachedAppProfilesRaw;
     private boolean mAppProfilesCached;
+    private int mProfile = Eink.PROFILE_DEFAULT;
     private Map<String, Integer> mAppProfiles = Collections.emptyMap();
+    private int mBenchMode = -1;
+    private String mFastMaps = Keys.DEFAULT_FAST_MAPS;
+    private int mReadingMode = Eink.READING_MODE;
     private final Runnable mUpdateTop = this::updateTopPackage;
 
     EinkPolicy(Context context) {
@@ -72,6 +76,7 @@ class EinkPolicy {
         ContentObserver observer = new ContentObserver(mHandler) {
             @Override
             public void onChange(boolean selfChange) {
+                refreshSettings();
                 applyAll();
             }
         };
@@ -112,7 +117,7 @@ class EinkPolicy {
                 // Most battery broadcasts are level, voltage or current changes.
                 if (t / 10f == mBatteryTemp) return;
                 mBatteryTemp = t / 10f;
-                applyFastGreyBand();
+                applyFastGreyBand(false);
             }
         }, new IntentFilter(Intent.ACTION_BATTERY_CHANGED), null, mHandler,
                 Context.RECEIVER_NOT_EXPORTED);
@@ -126,6 +131,7 @@ class EinkPolicy {
             }
         }, power, null, mHandler, Context.RECEIVER_NOT_EXPORTED);
         mHandler.post(() -> {
+            refreshSettings();
             updateTopPackage();
             applyAll();
         });
@@ -155,13 +161,31 @@ class EinkPolicy {
         }
     }
 
-    private void applyFastGreyBand() {
+    private void refreshSettings() {
+        mProfile = Eink.getProfile(mResolver);
+        String rawAppProfiles = Settings.System.getString(mResolver, Keys.EINK_APP_PROFILES);
+        // (An unset setting is a valid cached value too: no per-app profiles.)
+        if (!mAppProfilesCached || !Objects.equals(rawAppProfiles, mCachedAppProfilesRaw)) {
+            mCachedAppProfilesRaw = rawAppProfiles;
+            mAppProfiles = Eink.parseAppProfiles(rawAppProfiles);
+            mAppProfilesCached = true;
+        }
+        mBenchMode = Eink.benchMode(Settings.System.getInt(mResolver, Keys.EINK_BENCH_MODE, -1));
+        String maps = Settings.System.getString(mResolver, Keys.EINK_FAST_MAPS);
+        mFastMaps = maps != null ? maps : Keys.DEFAULT_FAST_MAPS;
+        mReadingMode = Settings.System.getInt(mResolver, Keys.EINK_READING_MODE, Eink.READING_MODE);
+    }
+
+    private void applyFastGreyBand(boolean force) {
         if (Float.isNaN(mBatteryTemp)) return;
         // 0.5 deg C of hysteresis against flapping at a band edge
+        if (!force && !Float.isNaN(mBandTemp) && Math.abs(mBatteryTemp - mBandTemp) < 0.5f
+                && mAppliedFastBand != null) {
+            return;
+        }
         float t = (!Float.isNaN(mBandTemp) && Math.abs(mBatteryTemp - mBandTemp) < 0.5f)
                 ? mBandTemp : mBatteryTemp;
-        String maps = Settings.System.getString(mResolver, Keys.EINK_FAST_MAPS);
-        String[] band = Eink.fastGreyBand(maps != null ? maps : Keys.DEFAULT_FAST_MAPS, t);
+        String[] band = Eink.fastGreyBand(mFastMaps, t);
         String key = band == null ? "" : band[0] + "/" + band[1];
         mBandTemp = t;
         if (key.equals(mAppliedFastBand)) return;
@@ -173,25 +197,13 @@ class EinkPolicy {
         }
     }
 
-    private Map<String, Integer> getCachedAppProfiles() {
-        String raw = Settings.System.getString(mResolver, Keys.EINK_APP_PROFILES);
-        // (An unset setting is a valid cached value too: no per-app profiles.)
-        if (!mAppProfilesCached || !Objects.equals(raw, mCachedAppProfilesRaw)) {
-            mCachedAppProfilesRaw = raw;
-            mAppProfiles = Eink.parseAppProfiles(raw);
-            mAppProfilesCached = true;
-        }
-        return mAppProfiles;
-    }
-
     private void applyAll() {
-        applyFastGreyBand();
+        applyFastGreyBand(true);
         applyMode();
     }
 
     private void applyMode() {
-        int profile = Eink.profileFor(getCachedAppProfiles(), mTopPackage,
-                Eink.getProfile(mResolver));
+        int profile = Eink.profileFor(mAppProfiles, mTopPackage, mProfile);
         boolean invert = profile == Eink.APP_INVERTED;
         if (invert && ((mPowerManager != null && !mPowerManager.isInteractive())
                 || (mKeyguardManager != null && mKeyguardManager.isKeyguardLocked()))) {
@@ -199,10 +211,9 @@ class EinkPolicy {
             // happens to be in the foreground.
             invert = false;
         }
-        int value = Eink.modeFor(profile, mResolver);
-        int bench = Eink.benchMode(Settings.System.getInt(mResolver, Keys.EINK_BENCH_MODE, -1));
-        if (bench >= 0) {
-            value = bench;
+        int value = Eink.modeFor(profile, mReadingMode);
+        if (mBenchMode != -1) {
+            value = mBenchMode;
             invert = false;
         }
         boolean valueChanged = value != mAppliedValue;
@@ -211,7 +222,7 @@ class EinkPolicy {
         mAppliedValue = value;
         mAppliedInvert = invert;
         if (invertChanged) SystemProperties.set(Eink.PROP_INVERT, invert ? "1" : "0");
-        if (valueChanged) SystemProperties.set(Eink.PROP_GLOBAL_MODE, Integer.toString(value));
+        if (valueChanged) SystemProperties.set(Eink.PROP_GLOBAL_MODE, Eink.modeString(value));
         Eink.requestRepaint();
     }
 }

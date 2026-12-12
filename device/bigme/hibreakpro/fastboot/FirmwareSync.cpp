@@ -211,6 +211,23 @@ bool SyncOnePartition(const char* name,
     }
 
     const uint64_t copy_len = std::min(src_size, dst_size);
+
+    // If source is larger than destination (e.g. tee_b 11 MiB -> tee_a 5 MiB), verify the
+    // trailing region is all zeros before writing anything so we never partially overwrite dst
+    // on failure or silently truncate firmware data.
+    for (uint64_t off = copy_len; off < src_size;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, src_size - off));
+        if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
+            *error_out = src_path + " tail: " + io_err;
+            return false;
+        }
+        if (HasAnyNonZero(src_buf.data(), n)) {
+            *error_out = std::string(name) + src_suffix + " has non-zero data past dst size";
+            return false;
+        }
+        off += n;
+    }
+
     SHA256_CTX src_ctx;
     SHA256_Init(&src_ctx);
 
@@ -246,21 +263,6 @@ bool SyncOnePartition(const char* name,
         return false;
     }
 
-    // If source is larger than destination (e.g. tee_b 11 MiB -> tee_a 5 MiB), verify the
-    // trailing region is all zeros so we never silently truncate firmware data.
-    for (uint64_t off = copy_len; off < src_size;) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, src_size - off));
-        if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
-            *error_out = src_path + " tail: " + io_err;
-            return false;
-        }
-        if (HasAnyNonZero(src_buf.data(), n)) {
-            *error_out = std::string(name) + src_suffix + " has non-zero data past dst size";
-            return false;
-        }
-        off += n;
-    }
-
     // If destination is larger than source (e.g. tee_a 5 MiB -> tee_b 11 MiB), zero any
     // non-zero tail bytes in destination.
     for (uint64_t off = copy_len; off < dst_size;) {
@@ -279,32 +281,34 @@ bool SyncOnePartition(const char* name,
         off += n;
     }
 
-    if (written > 0 && fsync(dst_fd.get()) != 0) {
-        *error_out = dst_path + " fsync failed: " + strerror(errno);
-        return false;
-    }
-    (void)posix_fadvise(dst_fd.get(), 0, 0, POSIX_FADV_DONTNEED);
-
     uint8_t src_digest[SHA256_DIGEST_LENGTH];
     SHA256_Final(src_digest, &src_ctx);
 
-    SHA256_CTX dst_ctx;
-    SHA256_Init(&dst_ctx);
-    for (uint64_t off = 0; off < copy_len;) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
-        if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
-            *error_out = dst_path + " verify: " + io_err;
+    if (written > 0) {
+        if (fsync(dst_fd.get()) != 0) {
+            *error_out = dst_path + " fsync failed: " + strerror(errno);
             return false;
         }
-        SHA256_Update(&dst_ctx, dst_buf.data(), n);
-        off += n;
-    }
-    uint8_t dst_digest[SHA256_DIGEST_LENGTH];
-    SHA256_Final(dst_digest, &dst_ctx);
+        (void)posix_fadvise(dst_fd.get(), 0, 0, POSIX_FADV_DONTNEED);
 
-    if (memcmp(src_digest, dst_digest, SHA256_DIGEST_LENGTH) != 0) {
-        *error_out = std::string(name) + dst_suffix + " SHA-256 verification failed";
-        return false;
+        SHA256_CTX dst_ctx;
+        SHA256_Init(&dst_ctx);
+        for (uint64_t off = 0; off < copy_len;) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
+            if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
+                *error_out = dst_path + " verify: " + io_err;
+                return false;
+            }
+            SHA256_Update(&dst_ctx, dst_buf.data(), n);
+            off += n;
+        }
+        uint8_t dst_digest[SHA256_DIGEST_LENGTH];
+        SHA256_Final(dst_digest, &dst_ctx);
+
+        if (memcmp(src_digest, dst_digest, SHA256_DIGEST_LENGTH) != 0) {
+            *error_out = std::string(name) + dst_suffix + " SHA-256 verification failed";
+            return false;
+        }
     }
 
     *bytes_written_out = written;
@@ -314,7 +318,7 @@ bool SyncOnePartition(const char* name,
              static_cast<unsigned long long>(src_size),
              static_cast<unsigned long long>(dst_size),
              static_cast<unsigned long long>(written),
-             HexPrefix(dst_digest).c_str());
+             HexPrefix(src_digest).c_str());
     *log_line = line;
     return true;
 }

@@ -1,0 +1,795 @@
+From 70efffba631cb77604302246cb3a127e8378e55b Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Sat, 12 Dec 2026 19:02:15 +0100
+Subject: [PATCH] SurfaceFlinger/RenderEngine: per-prop watch mask, cached
+ mode, watcher wake gating, zero-copy page tracker
+
+---
+ libs/renderengine/skia/EinkPageTracker.cpp    |  88 +++++++-------
+ libs/renderengine/skia/EinkPageTracker.h      |   5 +-
+ libs/renderengine/skia/SkiaRenderEngine.cpp   |  21 ++--
+ libs/renderengine/skia/SkiaRenderEngine.h     |   1 +
+ .../impl/EinkPropertyWatch.h                  |  79 ++++++++++---
+ .../CompositionEngine/src/Output.cpp          |  37 +++---
+ .../CompositionEngine/src/RenderSurface.cpp   |  19 +++-
+ .../DisplayHardware/EinkMotion.cpp            | 107 +++++++++++++-----
+ .../DisplayHardware/EinkMotion.h              |  17 ++-
+ 9 files changed, 252 insertions(+), 122 deletions(-)
+
+diff --git a/libs/renderengine/skia/EinkPageTracker.cpp b/libs/renderengine/skia/EinkPageTracker.cpp
+index 04a4153..b6f4c42 100644
+--- a/libs/renderengine/skia/EinkPageTracker.cpp
++++ b/libs/renderengine/skia/EinkPageTracker.cpp
+@@ -31,6 +31,7 @@
+ #include <log/log.h>
+ #include <renderengine/EinkTrack.h>
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ namespace android::renderengine::skia {
+@@ -44,9 +45,9 @@ namespace {
+ // 32 and 16 reads. Reads past the right or bottom edge clamp to the last column or row, which
+ // belongs to the same block in both passes.
+ //
+-// First pass, one output pixel per 4x4 block of the frame: white where any pixel of the block
+-// differs from the reference by more than 1/255 in any channel. Both are compositions of the same
+-// pipeline, so an app that draws the same page again gives the same pixels.
++// First pass, one output pixel per 4x4 block of the frame: white (alpha 1.0) where any pixel of
++// the block differs from the reference by more than 1/255 in any channel. Both are compositions
++// of the same pipeline, so an app that draws the same page again gives the same pixels.
+ const char* const kChangeSkSL = R"(
+     uniform shader a;
+     uniform shader b;
+@@ -61,23 +62,21 @@ const char* const kChangeSkSL = R"(
+             }
+         }
+         half c = d > 1.5 / 255.0 ? 1.0 : 0.0;
+-        return half4(c, c, c, 1.0);
++        return half4(c);
+     }
+ )";
+ 
+-// Second pass, one output pixel per 4x4 pixels of the first (a 16x16 block of the frame): white
+-// where any of them is.
++// Second pass, one output pixel per 4x4 pixels of the first (a 16x16 block of the frame): 4
++// hardware bilinear samples at the 2x2 sub-block centres; any changed texel contributes >= 0.25.
+ const char* const kAnySkSL = R"(
+     uniform shader m;
+     half4 main(float2 xy) {
+-        float2 o = floor(xy) * 4.0 + 0.5;
+-        half c = 0.0;
+-        for (int y = 0; y < 4; y++) {
+-            for (int x = 0; x < 4; x++) {
+-                c = max(c, m.eval(o + float2(float(x), float(y))).r);
+-            }
+-        }
+-        return half4(c, c, c, 1.0);
++        float2 o = floor(xy) * 4.0;
++        half s = m.eval(o + float2(1.0, 1.0)).a
++               + m.eval(o + float2(3.0, 1.0)).a
++               + m.eval(o + float2(1.0, 3.0)).a
++               + m.eval(o + float2(3.0, 3.0)).a;
++        return half4(s > 0.1 ? 1.0 : 0.0);
+     }
+ )";
+ 
+@@ -91,7 +90,10 @@ sk_sp<SkRuntimeEffect> makeEffect(const char* sksl, const char* what) {
+ bool fitSurface(sk_sp<SkSurface>& surface, SkISize size, SkSurface* like) {
+     if (!surface || surface->width() != size.width() || surface->height() != size.height() ||
+         surface->recordingContext() != like->recordingContext()) {
+-        surface = like->makeSurface(SkImageInfo::MakeN32Premul(size));
++        surface = like->makeSurface(SkImageInfo::MakeA8(size));
++        if (!surface) {
++            surface = like->makeSurface(SkImageInfo::MakeN32Premul(size));
++        }
+     }
+     return surface != nullptr;
+ }
+@@ -112,26 +114,17 @@ void EinkPageTracker::track(int32_t track, const sk_sp<SkImage>& frame, SkSurfac
+         EinkTrack::publish(current.id, 1.f);
+         return;
+     }
+-    const SkImageInfo info = like->imageInfo();
+-    // A new size, or another GPU context (protected content): a new reference.
+-    if (!mReference || mReference->width() != info.width() ||
+-        mReference->height() != info.height() ||
+-        mReference->recordingContext() != like->recordingContext()) {
+-        mReference = like->makeSurface(info);
+-        mValid = false;
+-        if (!mReference) {
+-            EinkTrack::publish(current.id, 1.f);
+-            return;
+-        }
+-    }
+-    // Comparable: the reference is the picture the panel got before this frame. Not after an
+-    // invalidate (a reused or failed composition), nor when this frame is composed a second time
+-    // (a missed composition-strategy prediction: the reference is its first composition).
+-    const bool comparable = mValid && current.epoch == mEpoch && current.id != mFrame;
++    const void* const context = like->recordingContext();
++    // Comparable: the reference is the picture the panel got before this frame, same dimensions
++    // and GPU context (not protected content). Not after an invalidate (a reused or failed
++    // composition), nor when this frame is composed a second time (a missed composition-strategy
++    // prediction: the reference is its first composition).
++    const bool comparable = mValid && mReference && mReference->width() == frame->width() &&
++            mReference->height() == frame->height() && mContext == context &&
++            current.epoch == mEpoch && current.id != mFrame;
+     const float changed = track == 2 && comparable ? measure(frame, like) : 1.f;
+-    SkPaint copy;
+-    copy.setBlendMode(SkBlendMode::kSrc);
+-    mReference->getCanvas()->drawImage(frame, 0, 0, SkSamplingOptions(), &copy);
++    mReference = frame;
++    mContext = context;
+     mValid = true;
+     mFrame = current.id;
+     mEpoch = current.epoch;
+@@ -140,8 +133,10 @@ void EinkPageTracker::track(int32_t track, const sk_sp<SkImage>& frame, SkSurfac
+ 
+ void EinkPageTracker::reset() {
+     mReference.reset();
++    mContext = nullptr;
+     mQuarter.reset();
+     mMap.reset();
++    mMapPixels.clear();
+     mValid = false;
+ }
+ 
+@@ -152,39 +147,36 @@ float EinkPageTracker::measure(const sk_sp<SkImage>& frame, SkSurface* like) {
+     const SkISize blocks{(quarter.width() + 3) / 4, (quarter.height() + 3) / 4};
+     if (!fitSurface(mQuarter, quarter, like) || !fitSurface(mMap, blocks, like)) return 1.f;
+     const SkSamplingOptions nearest(SkFilterMode::kNearest);
++    const SkSamplingOptions linear(SkFilterMode::kLinear);
+     SkPaint paint;
+     paint.setBlendMode(SkBlendMode::kSrc);
+     {
+-        // The snapshot is taken before the reference is drawn into again (no copy).
+         SkRuntimeShaderBuilder builder(sChange);
+         builder.child("a") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, nearest);
+-        builder.child("b") = mReference->makeImageSnapshot()->makeShader(SkTileMode::kClamp,
+-                                                                         SkTileMode::kClamp,
+-                                                                         nearest);
++        builder.child("b") =
++                mReference->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, nearest);
+         paint.setShader(builder.makeShader());
+         mQuarter->getCanvas()->drawPaint(paint);
+     }
+     {
+         SkRuntimeShaderBuilder builder(sAny);
+         builder.child("m") = mQuarter->makeImageSnapshot()->makeShader(SkTileMode::kClamp,
+-                                                                       SkTileMode::kClamp,
+-                                                                       nearest);
++                                                                       SkTileMode::kClamp, linear);
+         paint.setShader(builder.makeShader());
+         mMap->getCanvas()->drawPaint(paint);
+     }
+     // Waits for this frame's composition: only for a frame EinkMotion holds back anyway.
+-    const SkImageInfo mapInfo = SkImageInfo::MakeN32Premul(blocks);
+-    std::vector<uint32_t> map(static_cast<size_t>(blocks.width()) *
+-                              static_cast<size_t>(blocks.height()));
+-    if (!mMap->readPixels(mapInfo, map.data(),
+-                          static_cast<size_t>(blocks.width()) * sizeof(uint32_t), 0, 0)) {
++    const SkImageInfo mapInfo = SkImageInfo::MakeA8(blocks);
++    const size_t total = static_cast<size_t>(blocks.width()) * static_cast<size_t>(blocks.height());
++    mMapPixels.resize(total);
++    if (!mMap->readPixels(mapInfo, mMapPixels.data(), static_cast<size_t>(blocks.width()), 0, 0)) {
+         return 1.f;
+     }
+     size_t count = 0;
+-    for (const uint32_t px : map) {
+-        if ((px & 0xffu) > 0x7fu) count++;
++    for (const uint8_t px : mMapPixels) {
++        if (px > 0x7fu) count++;
+     }
+-    return static_cast<float>(count) / static_cast<float>(map.size());
++    return static_cast<float>(count) / static_cast<float>(total);
+ }
+ 
+ } // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/EinkPageTracker.h b/libs/renderengine/skia/EinkPageTracker.h
+index 8382acd..068a57f 100644
+--- a/libs/renderengine/skia/EinkPageTracker.h
++++ b/libs/renderengine/skia/EinkPageTracker.h
+@@ -21,6 +21,7 @@
+ #include <SkSurface.h>
+ 
+ #include <cstdint>
++#include <vector>
+ 
+ namespace android::renderengine::skia {
+ 
+@@ -40,12 +41,14 @@ public:
+ private:
+     float measure(const sk_sp<SkImage>& frame, SkSurface* like);
+ 
+-    sk_sp<SkSurface> mReference; // the panel's last composed picture
++    sk_sp<SkImage> mReference; // the panel's last composed picture
++    const void* mContext = nullptr; // recordingContext() identity of mReference
+     bool mValid = false;
+     uint64_t mFrame = 0; // the EinkTrack frame and epoch the reference is from
+     uint64_t mEpoch = 0;
+     sk_sp<SkSurface> mQuarter; // one pixel per 4x4 block of a comparison
+     sk_sp<SkSurface> mMap; // one pixel per 16x16 block of a comparison
++    std::vector<uint8_t> mMapPixels;
+ };
+ 
+ } // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index e171865..fcb0f76 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -378,6 +378,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
+     mTextureCleanupMgr.setDeferredStatus(false);
+     mTextureCleanupMgr.cleanup();
+     mEinkPageTracker.reset(); // its surfaces belong to the contexts
++    mEinkNoiseShader.reset();
+     mEinkNoise.reset();       // and so does the noise texture
+     mEinkNoiseContext = nullptr;
+ 
+@@ -819,25 +820,29 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+     // 2.5 ms; perfetto, 2026-12-03). The raster image when there is no Ganesh context (Graphite)
+     // or the upload failed.
+     GrRecordingContext* const gpu = canvas->recordingContext();
+-    if (!mEinkNoise || mEinkNoiseContext != gpu) {
++    if (!mEinkNoise || !mEinkNoiseShader || mEinkNoiseContext != gpu) {
++        mEinkNoiseShader.reset();
+         mEinkNoise = nullptr;
+         if (GrDirectContext* direct = GrAsDirectContext(gpu); direct && sNoise) {
+             mEinkNoise = SkImages::TextureFromImage(direct, sNoise, skgpu::Mipmapped::kNo,
+                                                     skgpu::Budgeted::kNo);
+         }
+         if (!mEinkNoise) mEinkNoise = sNoise;
++        if (mEinkNoise) {
++            // a data texture: no colour conversion, no filtering
++            mEinkNoiseShader = mEinkNoise->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
++                                                         SkSamplingOptions(SkFilterMode::kNearest));
++        }
+         mEinkNoiseContext = gpu;
+     }
+     const sk_sp<SkRuntimeEffect>& effect = e.mode >= 2 ? sEffectHd
+             : e.mode == 1                              ? sEffectFast
+                                                        : sEffectFull;
+-    if (!effect || !mEinkNoise || !frame) return false;
++    if (!effect || !mEinkNoiseShader || !frame) return false;
+     SkRuntimeShaderBuilder builder(effect);
+     builder.child("img") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                              SkSamplingOptions(SkFilterMode::kNearest));
+-    // a data texture: no colour conversion, no filtering
+-    builder.child("noise") = mEinkNoise->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
+-                                                       SkSamplingOptions(SkFilterMode::kNearest));
++    builder.child("noise") = mEinkNoiseShader;
+     const float sgn = e.invert ? -1.f : 1.f;
+     builder.uniform("lumaW") = SkV3{sgn * 0.299f, sgn * 0.587f, sgn * 0.114f};
+     builder.uniform("lumaB") = e.invert ? 1.f : 0.f;
+@@ -1507,8 +1512,10 @@ void SkiaRenderEngine::drawLayersInternal(
+             dstCanvas->drawAnnotation(SkRect::Make(dstCanvas->imageInfo().dimensions()),
+                                       String8::format("SurfaceID|%" PRIu64, id).c_str(), nullptr);
+         }
+-        sk_sp<SkImage> frame = offscreen ? activeSurface->makeTemporaryImage()
+-                                         : dstSurface->makeImageSnapshot();
++        sk_sp<SkImage> frame = offscreen
++                ? (display.eink.track != 0 ? activeSurface->makeImageSnapshot()
++                                           : activeSurface->makeTemporaryImage())
++                : dstSurface->makeImageSnapshot();
+         const bool drawn = drawEinkRender(display, frame, dstCanvas);
+         if (!drawn && offscreen && frame) {
+             // No pass: the composed frame must still reach the client target.
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 408d4fd..7d6760c 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -226,6 +226,7 @@ private:
+     EinkPageTracker mEinkPageTracker GUARDED_BY(mRenderingMutex);
+     // The e-ink pass's blue noise as a texture of the GPU context it was made in (drawEinkRender).
+     sk_sp<SkImage> mEinkNoise GUARDED_BY(mRenderingMutex);
++    sk_sp<SkShader> mEinkNoiseShader GUARDED_BY(mRenderingMutex);
+     const void* mEinkNoiseContext GUARDED_BY(mRenderingMutex) = nullptr; // identity only
+ 
+     // Same as mContext, but for protected content (eg. DRM)
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
+index 5a7ccd2..878d423 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
+@@ -20,10 +20,14 @@
+ #include <android-base/parseint.h>
+ #include <sys/system_properties.h>
+ 
++#include <string.h>
++
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <string>
++#include <string_view>
+ 
+ namespace android::compositionengine::impl {
+ 
+@@ -52,16 +56,27 @@ public:
+         kOthers,    // first call, unlisted property changed/added, or write in progress
+     };
+ 
+-    explicit EinkPropertyWatch(const std::array<const char*, N>& names) : mNames(names) {}
++    struct CheckResult {
++        Change change;
++        uint32_t changedMask;
++    };
+ 
+-    // Classifies property changes since the last call. Callers can skip reading hot properties
+-    // on kUnchanged and only reload tunables on kOthers.
+-    Change check() {
++    explicit EinkPropertyWatch(const std::array<const char*, N>& names) : mNames(names) {
++        static_assert(N <= 32, "changedMask is uint32_t");
++    }
++
++    // Classifies property changes since the last call and reports which listed properties moved.
++    // Callers can skip reading hot properties on kUnchanged, only re-read those whose bit is set
++    // in changedMask, and only reload tunables on kOthers.
++    CheckResult checkWithMask() {
++        constexpr uint32_t allMask = (N == 32) ? ~0u : ((uint32_t{1} << N) - 1u);
+         const uint32_t area = __system_property_area_serial();
+-        if (mKnown && area == mArea) return Change::kUnchanged;
+-        bool others = !mKnown;
++        if (mKnown && area == mArea) return {Change::kUnchanged, 0u};
++        const bool wasKnown = mKnown;
++        bool others = !wasKnown;
+         bool anyOdd = false;
+         uint32_t updates = 0;
++        uint32_t changedMask = 0;
+         for (size_t i = 0; i < N; i++) {
+             if (mInfo[i] == nullptr) {
+                 // Properties only appear with an area change: look again now.
+@@ -70,6 +85,7 @@ public:
+                     const uint32_t ser = __system_property_serial(mInfo[i]);
+                     if ((ser & 1u) != 0u) anyOdd = true;
+                     mCount[i] = (ser & 0xffffffu) >> 1;
++                    changedMask |= (uint32_t{1} << i);
+                     others = true; // added: its updates so far are not counted
+                 }
+                 continue;
+@@ -82,19 +98,27 @@ public:
+                 continue;
+             }
+             const uint32_t count = (ser & 0xffffffu) >> 1;
+-            updates += (count - mCount[i]) & kCountMask;
+-            mCount[i] = count;
++            const uint32_t delta = (count - mCount[i]) & kCountMask;
++            if (delta != 0) {
++                updates += delta;
++                mCount[i] = count;
++                changedMask |= (uint32_t{1} << i);
++            }
+         }
+         if (anyOdd) {
+             mKnown = false;
+-            return Change::kOthers;
++            return {Change::kOthers, allMask};
+         }
+-        if (area - mArea != updates) others = true;
++        if (!wasKnown || area - mArea != updates) others = true;
+         mArea = area;
+         mKnown = true;
+-        return others ? Change::kOthers : Change::kHotOnly;
++        return {others ? Change::kOthers : Change::kHotOnly, wasKnown ? changedMask : allMask};
+     }
+ 
++    // Classifies property changes since the last call. Callers can skip reading hot properties
++    // on kUnchanged and only reload tunables on kOthers.
++    Change check() { return checkWithMask().change; }
++
+     // True on the first call, and when a property other than the listed ones was written or
+     // added since the last call.
+     bool othersChanged() { return check() == Change::kOthers; }
+@@ -117,8 +141,33 @@ namespace eink_detail {
+ inline void copyValue(void* cookie, const char*, const char* value, uint32_t) {
+     *static_cast<std::string*>(cookie) = value;
+ }
++
++struct BufRead {
++    char* buf;
++    size_t len;
++};
++
++inline void copyToBuf(void* cookie, const char*, const char* value, uint32_t) {
++    auto* r = static_cast<BufRead*>(cookie);
++    const size_t n = strnlen(value, PROP_VALUE_MAX - 1);
++    std::memcpy(r->buf, value, n);
++    r->buf[n] = '\0';
++    r->len = n;
++}
+ } // namespace eink_detail
+ 
++// Reads a property's value from its prop_info into a caller-supplied stack buffer without heap
++// allocation, returning a string_view over the null-terminated buffer.
++inline std::string_view einkPropReadBuf(const prop_info* pi, char (&buf)[PROP_VALUE_MAX]) {
++    if (pi == nullptr) {
++        buf[0] = '\0';
++        return {};
++    }
++    eink_detail::BufRead r{buf, 0};
++    __system_property_read_callback(pi, eink_detail::copyToBuf, &r);
++    return {buf, r.len};
++}
++
+ // A property's value from its prop_info, parsed as base::GetBoolProperty / GetUintProperty do:
+ // the default when it doesn't exist, is empty or doesn't parse.
+ inline std::string einkPropValue(const prop_info* pi) {
+@@ -128,7 +177,8 @@ inline std::string einkPropValue(const prop_info* pi) {
+ }
+ 
+ inline bool einkPropBool(const prop_info* pi, bool defaultValue) {
+-    switch (base::ParseBool(einkPropValue(pi))) {
++    char buf[PROP_VALUE_MAX];
++    switch (base::ParseBool(einkPropReadBuf(pi, buf))) {
+         case base::ParseBoolResult::kTrue:
+             return true;
+         case base::ParseBoolResult::kFalse:
+@@ -140,9 +190,10 @@ inline bool einkPropBool(const prop_info* pi, bool defaultValue) {
+ 
+ template <typename T>
+ T einkPropUint(const prop_info* pi, T defaultValue) {
+-    const std::string value = einkPropValue(pi);
++    char buf[PROP_VALUE_MAX];
++    const std::string_view value = einkPropReadBuf(pi, buf);
+     T result;
+-    if (!value.empty() && base::ParseUint(value, &result)) return result;
++    if (!value.empty() && base::ParseUint(buf, &result)) return result;
+     return defaultValue;
+ }
+ 
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index f7845d5..5aff167 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1563,9 +1563,8 @@ float einkProp(const char* name, uint32_t def, float scale) {
+ 
+ // "l0,l1,...,l15": the panel level (0-15) for each of the 16 steps of the 16-level version, packed
+ // 4 bits per step. Missing or invalid entries keep the identity.
+-uint64_t einkLevelMap(const char* name) {
++uint64_t einkLevelMap(const std::string& s) {
+     uint64_t map = 0xFEDCBA9876543210ull;
+-    const std::string s = base::GetProperty(name, "");
+     size_t pos = 0;
+     for (uint64_t k = 0; k < 16 && pos < s.size(); k++) {
+         const size_t end = std::min(s.find(',', pos), s.size());
+@@ -1657,9 +1656,9 @@ EinkTunables loadEinkTunables() {
+                            base::GetUintProperty<uint32_t>("vendor.xrz.hibreak_fast_gamma_x100",
+                                                            135u),
+                            100.f);
+-    t.levelMapFast = einkLevelMap(base::GetProperty("debug.sf.eink.fast_levels", "").empty()
+-                                          ? "vendor.xrz.hibreak_fast_levels"
+-                                          : "debug.sf.eink.fast_levels");
++    std::string fastLevels = base::GetProperty("debug.sf.eink.fast_levels", "");
++    if (fastLevels.empty()) fastLevels = base::GetProperty("vendor.xrz.hibreak_fast_levels", "");
++    t.levelMapFast = einkLevelMap(fastLevels);
+     return t;
+ }
+ 
+@@ -1725,19 +1724,27 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     // 16-level pass, and replace the 1-bit frame while HWC still commits mode=4, dither=3.
+     static nsecs_t sClean1BitUntil = 0;
+     std::lock_guard lock(sMutex);
+-    const auto change = sWatch.check();
++    const auto [change, mask] = sWatch.checkWithMask();
+     if (change == Watch::Change::kOthers) {
+         sTunables = loadEinkTunables();
+     }
+     if (change != Watch::Change::kUnchanged) {
+-        sRawMode = compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kMode), 0u);
+-        sMode = sRawMode & 0xff;
+-        const uint32_t rawForce =
+-                compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kForce), 0u);
+-        sRawForceMode = (rawForce == 0xffffffffu) ? 0u : rawForce;
+-        sForceMode = sRawForceMode & 0xff;
+-        sCommitDisabled = compositionengine::impl::einkPropBool(sWatch.info(kCommit), false);
+-        sInvert = compositionengine::impl::einkPropBool(sWatch.info(kInvert), false);
++        if ((mask & (1u << kMode)) != 0u) {
++            sRawMode = compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kMode), 0u);
++            sMode = sRawMode & 0xff;
++        }
++        if ((mask & (1u << kForce)) != 0u) {
++            const uint32_t rawForce =
++                    compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kForce), 0u);
++            sRawForceMode = (rawForce == 0xffffffffu) ? 0u : rawForce;
++            sForceMode = sRawForceMode & 0xff;
++        }
++        if ((mask & (1u << kCommit)) != 0u) {
++            sCommitDisabled = compositionengine::impl::einkPropBool(sWatch.info(kCommit), false);
++        }
++        if ((mask & (1u << kInvert)) != 0u) {
++            sInvert = compositionengine::impl::einkPropBool(sWatch.info(kInvert), false);
++        }
+     }
+     const EinkTunables& t = sTunables;
+     const uint32_t mode = sMode;
+@@ -1799,7 +1806,7 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     // In a page mode (Reading's HD, 0xb1) it sends dither=0.
+     const bool composer1Bit = mode == 0u || mode == 0xb2u || mode == 0xb3u;
+     const nsecs_t now = (sClean1BitUntil != 0 || (gc16 && composer1Bit)) ? systemTime() : 0;
+-    if (s.pass() && s.strength > 0.f) {
++    if (s.pass()) {
+         if (gc16) {
+             // A GC16 the kernel leaves alone gets the 16-level version, the same as HD: Reading's
+             // pages, smooth text also after a swipe or a reader's menu. Before 2026-12-02 every
+diff --git a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
+index 60e9c27..4f6375a 100644
+--- a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
+@@ -228,12 +228,21 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
+             if (mBufferDamage && !mBufferDamage->isEmpty()) {
+                 // ANativeWindow surface damage uses the OpenGL convention (bottom-left origin).
+                 const int32_t height = static_cast<int32_t>(mTexture->getBuffer()->getHeight());
+-                std::vector<android_native_rect_t> rects;
+-                rects.reserve(static_cast<size_t>(mBufferDamage->end() - mBufferDamage->begin()));
+-                for (const Rect& r : *mBufferDamage) {
+-                    rects.push_back({r.left, height - r.top, r.right, height - r.bottom});
++                if (mBufferDamage->isRect()) {
++                    const Rect r = mBufferDamage->getBounds();
++                    const android_native_rect_t rect{r.left, height - r.top, r.right,
++                                                     height - r.bottom};
++                    native_window_set_surface_damage(mNativeWindow.get(), &rect, 1);
++                } else {
++                    std::vector<android_native_rect_t> rects;
++                    rects.reserve(
++                            static_cast<size_t>(mBufferDamage->end() - mBufferDamage->begin()));
++                    for (const Rect& r : *mBufferDamage) {
++                        rects.push_back({r.left, height - r.top, r.right, height - r.bottom});
++                    }
++                    native_window_set_surface_damage(mNativeWindow.get(), rects.data(),
++                                                     rects.size());
+                 }
+-                native_window_set_surface_damage(mNativeWindow.get(), rects.data(), rects.size());
+             }
+             mBufferDamage.reset();
+             status_t result = mNativeWindow->queueBuffer(mNativeWindow.get(),
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index d37bffc..9fc0748 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -23,6 +23,8 @@
+ #include <compositionengine/impl/Output.h>
+ #include <log/log.h>
+ 
++#include <pthread.h>
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
+@@ -127,8 +129,12 @@ void EinkMotion::setRepaint(std::function<void()> repaint) {
+         }
+         std::thread([this] { threadLoop(); }).detach();       // lives as long as SurfaceFlinger
+         std::thread([this] { sleepWatcherLoop(); }).detach(); // early wake on hibreak_sleep -> 0
+-        std::thread([this] { signalWatcherLoop(kTouchProperty); }).detach();  // a finger lifted
+-        std::thread([this] { signalWatcherLoop(kFingerProperty); }).detach(); // the sensor answered
++        std::thread([this] {
++            signalWatcherLoop(kTouchProperty, "EinkTouchW", mWaitingTouchLift);
++        }).detach(); // a finger lifted
++        std::thread([this] {
++            signalWatcherLoop(kFingerProperty, "EinkFingerW", mWaitingFinger);
++        }).detach(); // the sensor answered
+         std::thread([this] { forceWatcherLoop(); }).detach(); // a manual GC16 one-shot
+     }
+ }
+@@ -136,13 +142,19 @@ void EinkMotion::setRepaint(std::function<void()> repaint) {
+ void EinkMotion::reloadConfigIfChanged() {
+     // Skip hot-property reads completely when nothing in the property area changed, and only
+     // reload the tuning properties when an unlisted property changed.
+-    using Change = compositionengine::impl::EinkPropertyWatch<kHotCount>::Change;
+-    const Change ch = mWatch.check();
+-    if (ch == Change::kUnchanged) return;
+-    if (ch == Change::kOthers) reloadTunables();
+-    mConfig.touchDown = mConfig.touchEnabled && einkPropBool(mWatch.info(kHotTouch), false);
+-    mConfig.asleep = einkPropBool(mWatch.info(kHotSleep), false);
+-    mConfig.unlock = einkPropUint<uint64_t>(mWatch.info(kHotUnlock), 0);
++    using Watch = compositionengine::impl::EinkPropertyWatch<kHotCount>;
++    const auto [ch, mask] = mWatch.checkWithMask();
++    if (ch == Watch::Change::kUnchanged) return;
++    if (ch == Watch::Change::kOthers) reloadTunables();
++    if ((mask & (1u << kHotTouch)) != 0u) {
++        mConfig.touchDown = mConfig.touchEnabled && einkPropBool(mWatch.info(kHotTouch), false);
++    }
++    if ((mask & (1u << kHotSleep)) != 0u) {
++        mConfig.asleep = einkPropBool(mWatch.info(kHotSleep), false);
++    }
++    if ((mask & (1u << kHotUnlock)) != 0u) {
++        mConfig.unlock = einkPropUint<uint64_t>(mWatch.info(kHotUnlock), 0);
++    }
+ }
+ 
+ void EinkMotion::reloadTunables() {
+@@ -218,12 +230,35 @@ void EinkMotion::reloadTunables() {
+     c.antiFlickerQuiet =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.antiflicker_quiet_ms", 850));
+     c.prime = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.prime_ms", 700));
++    c.asleep = mConfig.asleep;
++    c.unlock = mConfig.unlock;
++    c.touchDown = c.touchEnabled
++            ? (mConfig.touchEnabled ? mConfig.touchDown : einkPropBool(mWatch.info(kHotTouch), false))
++            : false;
+     mConfig = c;
+ }
+ 
+ uint32_t EinkMotion::readMode() {
+-    const uint32_t mode = readUint(hotInfo(kHotMode, kModeProperty), 0);
+-    return mode == 0xffffffffu ? 0 : mode;
++    const prop_info* pi = hotInfo(kHotMode, kModeProperty);
++    if (!pi) {
++        mModeCached = false;
++        return 0;
++    }
++    const uint32_t sBefore = __system_property_serial(pi);
++    if (mModeCached && sBefore == mCachedModeSerial && (sBefore & 1u) == 0u) {
++        return mCachedMode;
++    }
++    const uint32_t raw = readUint(pi, 0);
++    const uint32_t mode = (raw == 0xffffffffu) ? 0u : raw;
++    const uint32_t sAfter = __system_property_serial(pi);
++    if ((sBefore & 1u) == 0u && sBefore == sAfter) {
++        mCachedMode = mode;
++        mCachedModeSerial = sAfter;
++        mModeCached = true;
++    } else {
++        mModeCached = false;
++    }
++    return mode;
+ }
+ 
+ uint32_t EinkMotion::modeSerial() {
+@@ -250,6 +285,7 @@ bool EinkMotion::touchDownNow() {
+ void EinkMotion::writeMode(uint32_t mode) {
+     base::SetProperty(kModeProperty, std::to_string(mode));
+     mWrittenSerial = modeSerial();
++    mModeCached = false;
+ }
+ 
+ bool EinkMotion::ownsMode(uint32_t written, uint32_t serial) {
+@@ -563,6 +599,7 @@ nsecs_t EinkMotion::fingerReadingUntil() {
+ }
+ 
+ void EinkMotion::sleepWatcherLoop() {
++    pthread_setname_np(pthread_self(), "EinkSleepW");
+     // Start sleep/wake holds right when system_server updates vendor.xrz.hibreak_sleep
+     // (~140 ms before the first post-setPowerMode(ON) composite on wake, and immediately on key
+     // release on sleep) while preserving all wakeMin/wakeMax/SFPS guards.
+@@ -583,19 +620,23 @@ void EinkMotion::sleepWatcherLoop() {
+     }
+ }
+ 
+-void EinkMotion::signalWatcherLoop(const char* name) {
++void EinkMotion::signalWatcherLoop(const char* name, const char* threadName,
++                                     const std::atomic<bool>& wantWake) {
++    pthread_setname_np(pthread_self(), threadName);
+     const prop_info* pi = findWhenThere(name);
+     uint32_t serial = __system_property_serial(pi);
+     while (true) {
+         uint32_t newSerial = serial;
+         __system_property_wait(pi, serial, &newSerial, nullptr);
+         serial = newSerial;
++        if (!wantWake.load(std::memory_order_seq_cst)) continue;
+         std::lock_guard lock(mMutex);
+         mCondition.notify_one();
+     }
+ }
+ 
+ void EinkMotion::forceWatcherLoop() {
++    pthread_setname_np(pthread_self(), "EinkForceW");
+     // A manual refresh (HiBreakParts' Eink.fullRefresh: the side key, the tile, the e-ink
+     // settings, a Key Mapper shortcut) writes the GC16 one-shot and asks for a composite. Read at
+     // the write: the composer takes it (and resets it to -1) with whatever composite comes next.
+@@ -889,6 +930,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+ }
+ 
+ void EinkMotion::threadLoop() {
++    pthread_setname_np(pthread_self(), "EinkMotion");
+     std::unique_lock lock(mMutex);
+     while (true) {
+         if (mRepaintPending) {
+@@ -1046,10 +1088,12 @@ void EinkMotion::threadLoop() {
+             // the unlock is likely to follow, so the lock screen waits for the sensor's answer,
+             // bounded by finger_max_ms. A match ends this hold with the unlock's own; no match
+             // (another finger, a knuckle) shows the lock screen once the sensor gives up.
+-            const nsecs_t readingUntil =
+-                    !mFreezeForSleep && !mFreezeForUnlock && mConfig.fingerMax > 0
+-                    ? fingerReadingUntil()
+-                    : 0;
++            const bool checkFinger =
++                    !mFreezeForSleep && !mFreezeForUnlock && mConfig.fingerMax > 0;
++            if (checkFinger) {
++                mWaitingFinger.store(true, std::memory_order_seq_cst);
++            }
++            const nsecs_t readingUntil = checkFinger ? fingerReadingUntil() : 0;
+             if (readingUntil != 0) {
+                 const nsecs_t until = mFreezeStart + mConfig.fingerMax;
+                 if (now < until) {
+@@ -1062,8 +1106,10 @@ void EinkMotion::threadLoop() {
+             if (!mForceArmed) due = std::min(due, armAt);
+             if (now < due) {
+                 mCondition.wait_for(lock, std::chrono::nanoseconds(due - now));
++                if (checkFinger) mWaitingFinger.store(false, std::memory_order_relaxed);
+                 continue;
+             }
++            if (checkFinger) mWaitingFinger.store(false, std::memory_order_relaxed);
+             if (!mForceArmed) {
+                 const uint32_t show = holdShow();
+                 if (show != 0) base::SetProperty(kForceModeProperty, oneShot(show));
+@@ -1183,19 +1229,24 @@ void EinkMotion::threadLoop() {
+         // immediately re-enter FAST and oscillate every 700 ms; but only for touchHold: a thumb
+         // resting while reading (or a touch that never ended for us) must not keep the screen in
+         // FAST's one-bit cheap pass. Once it has run out, the touch alone doesn't bring FAST back.
+-        if (mConfig.touchEnabled && touchDownNow()) {
+-            if (mTouchHoldSince == 0) mTouchHoldSince = now;
+-            if (now - mTouchHoldSince < mConfig.touchHold) {
+-                // Until the lift (signalWatcherLoop wakes us: it writes no composite), or until
+-                // the hold runs out.
+-                const nsecs_t left = mConfig.touchHold - (now - mTouchHoldSince);
+-                mCondition.wait_for(lock, std::chrono::nanoseconds(left));
+-                continue;
++        if (mConfig.touchEnabled) {
++            mWaitingTouchLift.store(true, std::memory_order_seq_cst);
++            if (touchDownNow()) {
++                if (mTouchHoldSince == 0) mTouchHoldSince = now;
++                if (now - mTouchHoldSince < mConfig.touchHold) {
++                    // Until the lift (signalWatcherLoop wakes us: it writes no composite), or until
++                    // the hold runs out.
++                    const nsecs_t left = mConfig.touchHold - (now - mTouchHoldSince);
++                    mCondition.wait_for(lock, std::chrono::nanoseconds(left));
++                    mWaitingTouchLift.store(false, std::memory_order_relaxed);
++                    continue;
++                }
++                mTouchHoldExpired = true;
++                mExpiredTouchSerial = touchSerial();
++                ALOGI("finger resting for %d ms: back to the normal mode",
++                      static_cast<int>(ns2ms(now - mTouchHoldSince)));
+             }
+-            mTouchHoldExpired = true;
+-            mExpiredTouchSerial = touchSerial();
+-            ALOGI("finger resting for %d ms: back to the normal mode",
+-                  static_cast<int>(ns2ms(now - mTouchHoldSince)));
++            mWaitingTouchLift.store(false, std::memory_order_relaxed);
+         }
+         mTouchHoldSince = 0;
+         // The screen is still: back to the user's mode, and one repaint in it. The composer
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 0f93b4e..ca4269c 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -16,6 +16,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <functional>
+ #include <mutex>
+@@ -219,10 +220,12 @@ private:
+                          bool visualChange);
+     void threadLoop();
+     void sleepWatcherLoop();
+-    // Wakes the thread whenever the property changes (vendor.xrz.hibreak_touch, _finger): a
+-    // finger lifted from the still screen or the fingerprint sensor's answer write no composite,
+-    // and the thread used to look for them every 100 ms and 40 ms.
+-    void signalWatcherLoop(const char* name);
++    // Wakes the thread whenever the property changes (vendor.xrz.hibreak_touch, _finger) and
++    // threadLoop is waiting for it: a finger lifted from the still screen or the fingerprint
++    // sensor's answer write no composite, and the thread used to look for them every 100 ms and
++    // 40 ms.
++    void signalWatcherLoop(const char* name, const char* threadName,
++                           const std::atomic<bool>& wantWake);
+     // Notices a GC16 one-shot (vendor.xrz.force_global_refresh_mode 4) when it is written: the
+     // composer takes it with the next composite, which may come before ours.
+     void forceWatcherLoop();
+@@ -270,6 +273,12 @@ private:
+     const prop_info* hotInfo(HotProperty p, const char* name) const;
+     compositionengine::impl::EinkPropertyWatch<kHotCount> mWatch;
+ 
++    uint32_t mCachedMode = 0;
++    uint32_t mCachedModeSerial = 0;
++    bool mModeCached = false;
++    std::atomic<bool> mWaitingTouchLift{false};
++    std::atomic<bool> mWaitingFinger{false};
++
+     nsecs_t mLastFrame = 0;
+     nsecs_t mLastMotionFrame = 0; // the last frame that counted as motion
+     nsecs_t mLastTouch = 0;       // the last composite with a finger down
+-- 
+2.50.1 (Apple Git-155)
+

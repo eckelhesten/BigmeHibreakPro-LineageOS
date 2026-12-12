@@ -1,0 +1,93 @@
+From 481ab552b45acbb3091c841f86c97ad972b10ef3 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Sat, 12 Dec 2026 18:54:02 +0100
+Subject: [PATCH] SurfaceFlinger: fix unlock mArmedShow, Reading DU prime
+ guard, and 0xB3 dither tracking
+
+---
+ .../CompositionEngine/src/Output.cpp           | 18 ++++++++++++++----
+ .../DisplayHardware/EinkMotion.cpp             | 10 +++++++---
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 1bd1b43..f7845d5 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1705,7 +1705,9 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+             "vendor.xrz.hibreak_finger", "vendor.xrz.fps_limit", "vendor.xrz.hwc_idle"}};
+     static EinkTunables sTunables;
+     static uint32_t sMode = 0u;
++    static uint32_t sRawMode = 0u;
+     static uint32_t sForceMode = 0u;
++    static uint32_t sRawForceMode = 0u;
+     static bool sCommitDisabled = false;
+     static bool sInvert = false;
+     // Whether the kernel would turn the next GC16 (0xb0/0x04) into 1-bit Atkinson
+@@ -1728,9 +1730,12 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+         sTunables = loadEinkTunables();
+     }
+     if (change != Watch::Change::kUnchanged) {
+-        sMode = compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kMode), 0u) & 0xff;
+-        sForceMode =
+-                compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kForce), 0u) & 0xff;
++        sRawMode = compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kMode), 0u);
++        sMode = sRawMode & 0xff;
++        const uint32_t rawForce =
++                compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kForce), 0u);
++        sRawForceMode = (rawForce == 0xffffffffu) ? 0u : rawForce;
++        sForceMode = sRawForceMode & 0xff;
+         sCommitDisabled = compositionengine::impl::einkPropBool(sWatch.info(kCommit), false);
+         sInvert = compositionengine::impl::einkPropBool(sWatch.info(kInvert), false);
+     }
+@@ -1816,9 +1821,14 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     if (trackKernelDither && commits) {
+         switch (effectiveMode) {
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4: // HD, GL16 (Y4/none)
+-            case 0xb3: case 0x11:                                // whole-panel A2, type 5
++            case 0x11:                                          // whole-panel A2, type 5
+                 sKernel1Bit = false;
+                 break;
++            case 0xb3: {
++                const uint32_t rawEff = (sForceMode != 0) ? sRawForceMode : sRawMode;
++                sKernel1Bit = (rawEff >> 29) != 5u;
++                break;
++            }
+             case 0xb0: case 0x04:
+                 // GC16: keeps the type it inherits, or takes the composer's 3 when it inherits 0.
+                 if (composer1Bit) {
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 2d4e9ea..d37bffc 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -619,7 +619,7 @@ void EinkMotion::forceWatcherLoop() {
+ }
+ 
+ bool EinkMotion::primeDue() {
+-    if (mFrozen || mAsleep || mFast) return false;
++    if (mFrozen || mAsleep || mFast || mBarsActive) return false;
+     // Drawn since the composer's 120 ms window after the one-shot (frames inside it go out with
+     // the GC16): that commit was the update after the GC16 already.
+     if (mLastContent > mPrimeFrom + ms2ns(150)) return false;
+@@ -1087,13 +1087,17 @@ void EinkMotion::threadLoop() {
+                     // bar, so barsMode stood in for the page mode): put the page mode back and show
+                     // the page in its page waveform now.
+                     writeMode(pageBase);
+-                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(pageBase)));
++                    const uint32_t wf = pageWaveform(pageBase);
++                    base::SetProperty(kForceModeProperty, oneShot(wf));
++                    mArmedShow = wf;
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 } else if (const uint32_t cur = readMode(); isPageMode(cur)) {
+                     // Direct SFPS unlock from sleep into a full-screen reader: onComposite returned
+                     // early while frozen so startBars() never ran; release in the page waveform.
+-                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(cur)));
++                    const uint32_t wf = pageWaveform(cur);
++                    base::SetProperty(kForceModeProperty, oneShot(wf));
++                    mArmedShow = wf;
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 }
+-- 
+2.50.1 (Apple Git-155)
+

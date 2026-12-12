@@ -1,7 +1,7 @@
-From bdd6a6484912be5caa24651e82b9930cf9079807 Mon Sep 17 00:00:00 2001
+From 66b3d9571e4bfb6f365a12b21f9f50377e441302 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Mon, 30 Nov 2026 21:54:05 +0100
-Subject: [PATCH] Dialer: readable colours on e-ink panels
+Subject: [PATCH 1/2] Dialer: readable colours on e-ink panels
 
 With debug.sysui.eink_palette=1 (the property SystemUI uses for its
 two-tone palette) the light half of every tonal colour is paper and the
@@ -55,13 +55,13 @@ Change-Id: Ie79cd81000ef5a38475a63c835e8174298fd1fa9
  .../calllogutils/PhoneAccountUtils.java       |  6 ++
  java/com/android/dialer/common/EinkUi.java    | 91 +++++++++++++++++++
  .../dialer/dialpadview/DialpadFragment.java   |  8 ++
- .../dialer/lettertile/LetterTileDrawable.java | 55 +++++++++--
+ .../dialer/lettertile/LetterTileDrawable.java | 57 ++++++++++--
  .../main/impl/bottomnav/BottomNavItem.java    | 10 +-
  .../base/res/values/styles_dialer_light.xml   |  2 +-
  .../android/dialer/widget/LinearColorBar.java | 29 ++++++
  .../android/incallui/StatusBarNotifier.java   | 26 ++++++
  .../android/incallui/ThemeColorManager.java   | 29 ++++++
- .../impl/answermethod/FlingUpDownMethod.java  | 60 ++++++++----
+ .../impl/answermethod/FlingUpDownMethod.java  | 58 ++++++++----
  .../impl/answermethod/TwoButtonMethod.java    |  7 ++
  .../incallui/incall/impl/InCallFragment.java  |  5 +
  .../impl/SurfaceViewVideoCallFragment.java    |  6 ++
@@ -395,10 +395,18 @@ index e8f45f0..1acfe82 100644
      // if the mToneGenerator creation fails, just continue without it.  It is
      // a local audio signal, and is not as important as the dtmf tone itself.
 diff --git a/java/com/android/dialer/lettertile/LetterTileDrawable.java b/java/com/android/dialer/lettertile/LetterTileDrawable.java
-index bfd51b8..b1799da 100644
+index bfd51b8..a7bb9cb 100644
 --- a/java/com/android/dialer/lettertile/LetterTileDrawable.java
 +++ b/java/com/android/dialer/lettertile/LetterTileDrawable.java
-@@ -38,6 +38,7 @@ import androidx.annotation.Nullable;
+@@ -22,6 +22,7 @@ import android.content.res.TypedArray;
+ import android.graphics.Bitmap;
+ import android.graphics.Bitmap.Config;
+ import android.graphics.Canvas;
++import android.graphics.Color;
+ import android.graphics.ColorFilter;
+ import android.graphics.Outline;
+ import android.graphics.Paint;
+@@ -38,6 +39,7 @@ import androidx.annotation.Nullable;
  
  import com.android.dialer.R;
  import com.android.dialer.common.Assert;
@@ -406,7 +414,7 @@ index bfd51b8..b1799da 100644
  
  import java.lang.annotation.Retention;
  import java.lang.annotation.RetentionPolicy;
-@@ -102,6 +103,10 @@ public class LetterTileDrawable extends Drawable {
+@@ -102,6 +104,10 @@ public class LetterTileDrawable extends Drawable {
    private final int spamColor;
    private final int defaultColor;
    private final int tileFontColor;
@@ -417,7 +425,7 @@ index bfd51b8..b1799da 100644
    private final float letterToTileRatio;
    @NonNull private final Drawable defaultPersonAvatar;
    @NonNull private final Drawable defaultBusinessAvatar;
-@@ -120,16 +125,18 @@ public class LetterTileDrawable extends Drawable {
+@@ -120,16 +126,18 @@ public class LetterTileDrawable extends Drawable {
    private String displayName;
  
    public LetterTileDrawable(final Resources res) {
@@ -441,7 +449,7 @@ index bfd51b8..b1799da 100644
  
      paint.setTypeface(Typeface.create("@*android:string/config_headlineFontFamilyMedium", Typeface.NORMAL));
      paint.setTextAlign(Align.CENTER);
-@@ -139,6 +146,11 @@ public class LetterTileDrawable extends Drawable {
+@@ -139,6 +147,11 @@ public class LetterTileDrawable extends Drawable {
      color = defaultColor;
    }
  
@@ -453,7 +461,7 @@ index bfd51b8..b1799da 100644
    private Rect getScaledBounds(float scale, float offset) {
      // The drawable should be drawn in the middle of the canvas without changing its width to
      // height ratio.
-@@ -195,14 +207,33 @@ public class LetterTileDrawable extends Drawable {
+@@ -195,14 +208,34 @@ public class LetterTileDrawable extends Drawable {
    }
  
    private void drawLetterTile(final Canvas canvas) {
@@ -464,8 +472,9 @@ index bfd51b8..b1799da 100644
 +    // screen).
 +    final boolean eink = EinkUi.ENABLED;
 +    final int alpha = paint.getAlpha();
-+    final int tileColor = eink ? EinkUi.ink(resources) : color;
-+    final int fontColor = eink ? EinkUi.paper(resources) : tileFontColor;
++    final int einkPaper = eink ? EinkUi.paper(resources) : 0;
++    final int tileColor = eink ? (einkPaper == Color.WHITE ? Color.BLACK : Color.WHITE) : color;
++    final int fontColor = eink ? einkPaper : tileFontColor;
      // Draw background color.
 -    paint.setColor(color);
 +    paint.setColor(tileColor);
@@ -488,7 +497,7 @@ index bfd51b8..b1799da 100644
      } else {
        canvas.drawRect(bounds, paint);
      }
-@@ -216,7 +247,8 @@ public class LetterTileDrawable extends Drawable {
+@@ -216,7 +249,8 @@ public class LetterTileDrawable extends Drawable {
        paint.setTextSize(scale * letterToTileRatio * minDimension);
        paint.getTextBounds(firstChar, 0, 1, rect);
        paint.setTypeface(Typeface.create("@*android:string/config_bodyFontFamily", Typeface.NORMAL));
@@ -498,7 +507,7 @@ index bfd51b8..b1799da 100644
  
        // Draw the letter in the canvas, vertically shifted up or down by the user-defined
        // offset
-@@ -235,6 +267,15 @@ public class LetterTileDrawable extends Drawable {
+@@ -235,6 +269,15 @@ public class LetterTileDrawable extends Drawable {
              "Unable to find drawable for contact type " + contactType);
        }
  
@@ -743,7 +752,7 @@ index 1b73354..4f7d67c 100644
  
    @ColorInt
 diff --git a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
-index e4b8c4b..6cfb7e1 100644
+index e4b8c4b..2acbfa7 100644
 --- a/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
 +++ b/java/com/android/incallui/answer/impl/answermethod/FlingUpDownMethod.java
 @@ -26,6 +26,7 @@ import android.animation.ValueAnimator;
@@ -802,7 +811,7 @@ index e4b8c4b..6cfb7e1 100644
  
      // Animate decline icon
      if (isAcceptingFlow || getParent().isVideoCall() || getParent().isVideoUpgradeRequest()) {
-@@ -460,13 +468,20 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -460,13 +468,18 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      if (shouldShowPhotoInPuck()) {
        fadeToward(contactPuckIcon, positiveAdjustedProgress);
      }
@@ -813,12 +822,10 @@ index e4b8c4b..6cfb7e1 100644
 -            contactPuckIcon.getContext().getColor(R.color.incoming_answer_icon),
 -            (int) (0xFF * (1 - iconProgress)));
 -    contactPuckIcon.setImageTintList(ColorStateList.valueOf(iconColor));
-+    if (EinkUi.ENABLED) {
-+      // E-ink: keep the puck white on the black call screen and the icon solid black (fading the
-+      // puck to black hides it against the black background, and fading the icon tint turns it
-+      // white on the white puck).
-+      contactPuckIcon.setImageTintList(ColorStateList.valueOf(Color.BLACK));
-+    } else {
++    // E-ink: keep the puck white on the black call screen and the icon solid black (set once in
++    // onCreateView/resetTouchState: fading the puck to black hides it against the black
++    // background, and fading the icon tint turns it white on the white puck).
++    if (!EinkUi.ENABLED) {
 +      float iconProgress = Math.min(1f, positiveAdjustedProgress * 4);
 +      @ColorInt
 +      int iconColor =
@@ -830,7 +837,7 @@ index e4b8c4b..6cfb7e1 100644
  
      // Move puck.
      if (isAcceptingFlow) {
-@@ -483,6 +498,14 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -483,6 +496,14 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      Trace.endSection();
    }
  
@@ -845,7 +852,7 @@ index e4b8c4b..6cfb7e1 100644
    private void startSwipeToAnswerSwipeAnimation() {
      LogUtil.i("FlingUpDownMethod.startSwipeToAnswerSwipeAnimation", "Start swipe animation.");
      resetTouchState();
-@@ -504,8 +527,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
+@@ -504,8 +525,7 @@ public class FlingUpDownMethod extends AnswerMethod implements OnProgressChanged
      contactPuckBackground.animate().scaleY(1 /* scaleY */);
      contactPuckBackground.setBackgroundTintList(null);
      contactPuckBackground.setColorFilter(null);

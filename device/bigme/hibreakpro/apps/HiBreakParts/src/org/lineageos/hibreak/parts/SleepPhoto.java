@@ -126,8 +126,8 @@ final class SleepPhoto {
             try {
                 String[] f = s.split(";");
                 if (f.length != 6 || !"1".equals(f[0])) return null;
-                RectF r = new RectF(Float.parseFloat(f[2]), Float.parseFloat(f[3]),
-                        Float.parseFloat(f[4]), Float.parseFloat(f[5]));
+                RectF r = new RectF(parseFinite(f[2]), parseFinite(f[3]),
+                        parseFinite(f[4]), parseFinite(f[5]));
                 if (!(r.left >= 0 && r.top >= 0 && r.right <= 1.0001f && r.bottom <= 1.0001f
                         && r.width() > 0.01f && r.height() > 0.01f)) {
                     return null;
@@ -201,6 +201,16 @@ final class SleepPhoto {
      * tells SystemUI. Blocking: off the main thread. False if it fails.
      */
     static synchronized boolean render(Context context, File source, Crop crop) {
+        return render(context, source, crop, null);
+    }
+
+    /**
+     * Makes the photo SystemUI shows from {@code source} and {@code crop}, optionally commits
+     * {@code source} to {@code commitSourceTo}, keeps the crop, and tells SystemUI. Blocking: off
+     * the main thread. False if it fails.
+     */
+    static synchronized boolean render(Context context, File source, Crop crop,
+            File commitSourceTo) {
         final Point area = photoArea(context);
         final int w = area.x;
         final int h = area.y;
@@ -246,6 +256,7 @@ final class SleepPhoto {
             out.recycle();
         }
         if (!ok) return false;
+        if (commitSourceTo != null && !source.renameTo(commitSourceTo)) return false;
         final ContentResolver cr = SystemSettingsStore.deviceResolver(context);
         Settings.System.putString(cr, Keys.SLEEP_PHOTO_CROP, crop.encode());
         Settings.System.putString(cr, Keys.SLEEP_PHOTO_RECIPE, made(recipe, w, h));
@@ -356,11 +367,11 @@ final class SleepPhoto {
             if (tune == null || tune.isEmpty()) return def;
             try {
                 final String[] f = tune.split(",");
-                return new Recipe(clamp(Float.parseFloat(f[0]), 0.2f, 0.8f),
-                        clamp(Float.parseFloat(f[1]), 0f, 2f),
-                        clamp(Float.parseFloat(f[2]), 0f, 3f),
-                        clamp(Float.parseFloat(f[3]), 1f, 8f),
-                        f.length > 4 ? clamp(Float.parseFloat(f[4]), 0.5f, 3f) : def.panelGamma);
+                return new Recipe(clamp(parseFinite(f[0]), 0.2f, 0.8f),
+                        clamp(parseFinite(f[1]), 0f, 2f),
+                        clamp(parseFinite(f[2]), 0f, 3f),
+                        clamp(parseFinite(f[3]), 1f, 8f),
+                        f.length > 4 ? clamp(parseFinite(f[4]), 0.5f, 3f) : def.panelGamma);
             } catch (RuntimeException e) {
                 Log.w(TAG, "bad " + Keys.SLEEP_PHOTO_TUNE + ": " + tune);
                 return def;
@@ -379,16 +390,13 @@ final class SleepPhoto {
             final int h = bitmap.getHeight();
             final int[] px = new int[w * h];
             bitmap.getPixels(px, 0, w, 0, 0, w, h);
-            final float[] v = new float[w * h];
             final int[] histogram = new int[256];
-            for (int i = 0; i < v.length; i++) {
-                final int g = px[i] & 0xff;
-                histogram[g]++;
-                v[i] = g / 255f;
+            for (int i = 0; i < px.length; i++) {
+                histogram[px[i] & 0xff]++;
             }
 
             // Levels.
-            final long clip = (long) v.length / 200;
+            final long clip = (long) px.length / 200;
             int lo = 0;
             for (long n = 0; lo < 255 && (n += histogram[lo]) <= clip; ) lo++;
             int hi = 255;
@@ -401,41 +409,60 @@ final class SleepPhoto {
                 gain = maxGain;
             }
             final int[] counts = new int[256];
-            for (int i = 0; i < v.length; i++) {
-                v[i] = clamp((v[i] - low) * gain, 0f, 1f);
-                counts[Math.round(v[i] * 255f)]++;
+            final float[] toneLut = new float[256];
+            for (int g = 0; g < 256; g++) {
+                final float s = clamp((g / 255f - low) * gain, 0f, 1f);
+                toneLut[g] = s;
+                counts[Math.round(s * 255f)] += histogram[g];
             }
 
             // Tone: the median where it shows.
             int med = 0;
-            for (long n = 0; med < 255 && (n += counts[med]) < v.length / 2; ) med++;
+            for (long n = 0; med < 255 && (n += counts[med]) < px.length / 2; ) med++;
             final float m = clamp(med / 255f, 0.02f, 0.98f);
             final float gamma = clamp((float) (Math.log(median) / Math.log(m)), 0.5f, 1.4f);
-            for (int i = 0; i < v.length; i++) v[i] = (float) Math.pow(v[i], gamma);
+            for (int g = 0; g < 256; g++) {
+                toneLut[g] = (float) Math.pow(toneLut[g], gamma);
+            }
+
+            final float[] v = new float[px.length];
+            for (int i = 0; i < px.length; i++) {
+                v[i] = toneLut[px[i] & 0xff];
+            }
 
             // Clarity, then detail.
-            if (clarity > 0f) {
-                sharpen(v, w, h, Math.max(2, Math.round(w * 0.015f)), clarity);
+            if (clarity > 0f || detail > 0f) {
+                final float[] b = new float[v.length];
+                final float[] tmp = new float[v.length];
+                if (clarity > 0f) {
+                    sharpen(v, b, tmp, w, h, Math.max(2, Math.round(w * 0.015f)), clarity);
+                }
+                if (detail > 0f) {
+                    sharpen(v, b, tmp, w, h, 1, detail);
+                }
             }
-            if (detail > 0f) sharpen(v, w, h, 1, detail);
 
             // Panel tone: x such that the pass's ((x - 0.04) / (white - 0.04)) ^ passGamma is
             // v ^ panelGamma. 0 stays black, 1 white.
             final double e = panelGamma / passGamma;
             final float span = passWhite - 0.04f;
-            for (int i = 0; i < v.length; i++) {
-                final float t = clamp(v[i], 0f, 1f);
+            final int[] outLut = new int[4096];
+            for (int j = 0; j < outLut.length; j++) {
+                final float t = j / 4095f;
                 final float x = t <= 0f ? 0f : t >= 1f ? 1f : 0.04f + span * (float) Math.pow(t, e);
                 final int g = Math.round(x * 255f);
-                px[i] = 0xff000000 | (g << 16) | (g << 8) | g;
+                outLut[j] = 0xff000000 | (g << 16) | (g << 8) | g;
+            }
+            for (int i = 0; i < v.length; i++) {
+                px[i] = outLut[Math.round(clamp(v[i], 0f, 1f) * 4095f)];
             }
             bitmap.setPixels(px, 0, w, 0, 0, w, h);
         }
 
         /** v += amount * (v - blur(v)), the blur three box passes of the given radius. */
-        private static void sharpen(float[] v, int w, int h, int radius, float amount) {
-            final float[] b = v.clone();
-            final float[] tmp = new float[v.length];
+        private static void sharpen(float[] v, float[] b, float[] tmp, int w, int h, int radius,
+                float amount) {
+            System.arraycopy(v, 0, b, 0, v.length);
             for (int pass = 0; pass < 3; pass++) {
                 boxRows(b, tmp, w, h, radius);
                 boxColumns(tmp, b, w, h, radius);
@@ -458,18 +485,33 @@ final class SleepPhoto {
 
         private static void boxColumns(float[] in, float[] out, int w, int h, int r) {
             final float norm = 1f / (2 * r + 1);
-            for (int x = 0; x < w; x++) {
-                float sum = 0f;
-                for (int k = -r; k <= r; k++) sum += in[Math.min(h - 1, Math.max(0, k)) * w + x];
-                for (int y = 0; y < h; y++) {
-                    out[y * w + x] = sum * norm;
-                    sum += in[Math.min(h - 1, y + r + 1) * w + x] - in[Math.max(0, y - r) * w + x];
+            final float[] colSum = new float[w];
+            for (int k = -r; k <= r; k++) {
+                final int row = Math.min(h - 1, Math.max(0, k)) * w;
+                for (int x = 0; x < w; x++) {
+                    colSum[x] += in[row + x];
+                }
+            }
+            for (int y = 0; y < h; y++) {
+                final int outRow = y * w;
+                final int addRow = Math.min(h - 1, y + r + 1) * w;
+                final int subRow = Math.max(0, y - r) * w;
+                for (int x = 0; x < w; x++) {
+                    out[outRow + x] = colSum[x] * norm;
+                    colSum[x] += in[addRow + x] - in[subRow + x];
                 }
             }
         }
     }
 
+    private static float parseFinite(String s) {
+        final float v = Float.parseFloat(s);
+        if (!Float.isFinite(v)) throw new NumberFormatException("non-finite float: " + s);
+        return v;
+    }
+
     private static float clamp(float v, float lo, float hi) {
+        if (Float.isNaN(v)) return lo;
         return Math.max(lo, Math.min(hi, v));
     }
 

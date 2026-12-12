@@ -1,7 +1,7 @@
-From 1d61372e2bd08a6c5c0440014548d8b906a3e468 Mon Sep 17 00:00:00 2001
+From b38b36b2af923225df5509dddeb88876ba050790 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Wed, 2 Dec 2026 12:50:28 +0100
-Subject: [PATCH] Dialer: show the caller at once on e-ink panels
+Subject: [PATCH 2/2] Dialer: show the caller at once on e-ink panels
 
 The answer screen fades the contact grid (account line, name, number)
 in from alpha 0 over answer_animate_entry_millis (1000 ms) while sliding

@@ -23,6 +23,7 @@ import zipfile
 
 # update_engine/update_metadata.proto (only the fields read here)
 REPLACE, REPLACE_BZ, ZERO, DISCARD, REPLACE_XZ = 0, 1, 6, 7, 8
+CHUNK = 1024 * 1024
 OP_NAMES = {0: "REPLACE", 1: "REPLACE_BZ", 2: "MOVE", 3: "BSDIFF", 4: "SOURCE_COPY",
             5: "SOURCE_BSDIFF", 6: "ZERO", 7: "DISCARD", 8: "REPLACE_XZ", 9: "PUFFDIFF",
             10: "BROTLI_BSDIFF", 11: "ZUCCHINI", 12: "LZ4DIFF_BSDIFF", 13: "LZ4DIFF_PUFFDIFF",
@@ -123,9 +124,14 @@ class Payload:
                 t = one(op, 1, 0)
                 extents = [fields(e) for e in many(op, 6)]
                 if t in (ZERO, DISCARD):
+                    zeros = memoryview(b"\0" * CHUNK)
                     for e in extents:
                         out.seek(one(e, 1, 0) * bs)
-                        out.write(b"\0" * one(e, 2, 0) * bs)
+                        rem = one(e, 2, 0) * bs
+                        while rem > 0:
+                            step = min(rem, CHUNK)
+                            out.write(zeros[:step])
+                            rem -= step
                     continue
                 if t not in (REPLACE, REPLACE_BZ, REPLACE_XZ):
                     raise ValueError(f"{name}: operation {OP_NAMES.get(t, t)} not supported")
@@ -149,14 +155,17 @@ class Payload:
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
+        for chunk in iter(lambda: f.read(CHUNK), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ("list", "extract", "check"):
-        sys.exit(__doc__)
+    if len(argv) < 2 or argv[0] not in ("list", "extract", "check") or (
+        argv[0] in ("extract", "check") and len(argv) < 3
+    ):
+        print(__doc__, file=sys.stderr, end="")
+        return 2
     cmd, pl = argv[0], Payload(argv[1])
     if cmd == "list":
         for name, p in pl.partitions.items():
@@ -178,12 +187,15 @@ def main(argv):
         if p is None:
             print(f"FAIL {name}: not in the payload")
             bad = 1
-        elif p["size"] != os.path.getsize(img) or p["sha256"] != sha256_file(img):
-            print(f"FAIL {name}: payload has {p['size']} bytes {p['sha256']}, expected "
-                  f"{os.path.getsize(img)} bytes {sha256_file(img)}")
-            bad = 1
         else:
-            print(f"ok {name} {p['sha256']}")
+            got_sz = os.path.getsize(img)
+            got_sha = sha256_file(img)
+            if p["size"] != got_sz or p["sha256"] != got_sha:
+                print(f"FAIL {name}: payload has {p['size']} bytes {p['sha256']}, expected "
+                      f"{got_sz} bytes {got_sha}")
+                bad = 1
+            else:
+                print(f"ok {name} {p['sha256']}")
     return bad
 
 

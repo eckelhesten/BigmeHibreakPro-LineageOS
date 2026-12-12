@@ -78,7 +78,7 @@ build_type="${BUILD_TYPE:-userdebug}"
 want_stamp="$HIBREAK_FLAVOR:$build_type"
 stamp="$OUT/.hibreak-flavor"
 last=$(cat "$stamp" 2>/dev/null || echo "microg:userdebug")
-if [ -d "$OUT" ] && [ "$last" != "$want_stamp" ]; then
+if [ -d "$OUT" ] && { [ -f "$stamp" ] || [ -d "$OUT/system" ]; } && [ "$last" != "$want_stamp" ]; then
   echo "== build $last -> $want_stamp: installclean"
   m installclean || { echo "BUILD_RESULT=installclean-failed"; exit 1; }
 fi

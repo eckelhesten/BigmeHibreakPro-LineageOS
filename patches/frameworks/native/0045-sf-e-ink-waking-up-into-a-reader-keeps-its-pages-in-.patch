@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 10 Dec 2026 21:38:02 +0100
+Subject: [PATCH] sf: e-ink: waking up into a reader keeps its pages in 16
+ greys
+
+Waking up into Kindle after the Polaroid sleep screen, the page after
+the wake and every tap turn after it went out in 1 bit until a swipe, a
+menu or an HD update came by. A GC16 (a Reading page) takes over the
+kernel's dither type of the update before it, and the wake picture left
+type 3: the notification shade is still on screen as the wake hold lets
+go, so startBars wrote the reader-menu mode (FAST) in the first
+composite, and the composer gives a one-shot over NORMAL or FAST dither
+3. The FAST one-shot of page_wake (native 0031) got 3 the same way.
+
+Measured 2026-12-10 (perfetto, the kernel's d_task threads, composer
+commits in logcat): Polaroid wake mode=4 dither=3, then the page and the
+turns after it dithered, also with native 0044's FAST. A one-shot over
+Reading's HD gets dither 0 (b0 and b2 seen).
+
+- startBars holds barsMode back while the one-shot a wake or unlock hold
+  was let go with is still in the property (the composer writes -1 when
+  it takes it); the next composite writes it if the status bar is still
+  there. Until then the bars logic decides as if it were in.
+- Waking up into a reader's full-screen page (debug.sf.eink_sleep.
+  page_wake) shows the page in its page waveform at once, instead of a
+  FAST one-shot and a settle. Kindle's redraw of the same page right
+  after is held and measured against it, so it is no second update.
+
+The wake one-shots themselves are unchanged: the clock style's DU draws
+as before (the kernel gives a DU with dither 0 type 3, the same as 3).
+
+Checked without a build: an EinkMotion harness (fake property area and
+composer with the decompiled one-shot rule), old against new code, for
+Polaroid and clock wakes, the shade gone before, with or after the
+release, the lock screen, an unlock, and Default-mode wakes (unchanged).
+---
+ .../DisplayHardware/EinkMotion.cpp            | 78 +++++++++++++++----
+ .../DisplayHardware/EinkMotion.h              | 18 +++--
+ 2 files changed, 76 insertions(+), 20 deletions(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 25dd1b5..2d4e9ea 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -261,6 +261,8 @@ void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
+     mBase = base;
+     mWritten = mConfig.fastMode;
+     writeMode(mWritten);
++    // barsMode, if it was waiting (startBars), comes with the end of the motion (settleBars).
++    mBarsUnwritten = false;
+     mFast = true;
+     mMotionEnd = now;
+     mTouchHoldSince = 0;
+@@ -313,27 +315,52 @@ void EinkMotion::startBars(uint32_t base) {
+     // app, FAST. The page mode comes back with the next full-screen page.
+     mBarsBase = base;
+     mBarsActive = true;
++    // Right after a wake or unlock (the notification shade is still on screen as the panel is
++    // let go): the composer takes that hold's one-shot with the next composite and, over NORMAL
++    // or FAST, gives it dither type 3, which the reader's next page (a GC16) takes over. So
++    // barsMode waits until the composer has taken it (compositeLocked writes it then).
++    mBarsUnwritten = holdShotPending();
++    if (mBarsUnwritten) {
++        mBarsBaseSerial = modeSerial();
++        return;
++    }
+     writeMode(mConfig.barsMode);
+ }
+ 
++bool EinkMotion::barsOwned() {
++    // The property holds our barsMode, or still the page mode while barsMode waits (startBars),
++    // and nobody wrote it since.
++    return mBarsUnwritten ? modeSerial() == mBarsBaseSerial
++                          : ownsMode(mConfig.barsMode, mWrittenSerial);
++}
++
+ void EinkMotion::endBars() {
+     // Put the page mode back, unless someone else changed the mode meanwhile.
+-    if (mBarsActive && ownsMode(mConfig.barsMode, mWrittenSerial)) {
++    if (mBarsActive && !mBarsUnwritten && ownsMode(mConfig.barsMode, mWrittenSerial)) {
+         writeMode(mBarsBase);
+     }
+     mBarsActive = false;
++    mBarsUnwritten = false;
+ }
+ 
+ bool EinkMotion::takeBarsBase(uint32_t* base) {
+     // The page mode the reader's menu stands in for, if the property still holds our barsMode.
+-    if (!mBarsActive || !ownsMode(mConfig.barsMode, mWrittenSerial)) {
++    if (!mBarsActive || !barsOwned()) {
+         return false;
+     }
+     *base = mBarsBase;
+     mBarsActive = false;
++    mBarsUnwritten = false;
+     return true;
+ }
+ 
++bool EinkMotion::holdShotPending() {
++    // The one-shot a wake or unlock hold was let go with is still in the property: the composer
++    // hasn't taken it yet (it writes -1 when it does; anyone else's write replaces it).
++    if (mHoldShot && forceSerial() != mHoldShotSerial) mHoldShot = false;
++    return mHoldShot;
++}
++
+ void EinkMotion::settleBars() {
+     // The motion ended (mBase is about to be put back): in the mode the status bar asks for now.
+     if (mBarsActive && mBase == mConfig.barsMode && !(mConfig.readingBars && mBarsVisible)) {
+@@ -369,15 +396,18 @@ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
+ }
+ 
+ bool EinkMotion::wakeIntoPage() {
+-    // A wake (not an unlock: the lock screen has the status bar) back into a reader's page: the
+-    // user's mode is a page mode and nothing with the status bar is on screen.
+-    return mConfig.pageWake && mConfig.settleForce && !mFreezeForSleep && !mFreezeForUnlock &&
+-            isPageMode(readMode()) && !mBarsVisible;
++    // A wake (not an unlock: an unlock into a page shows the page itself) back into a reader's
++    // page: the user's mode is a page mode and nothing with the status bar is on screen.
++    return mConfig.pageWake && !mFreezeForSleep && !mFreezeForUnlock && isPageMode(readMode()) &&
++            !mBarsVisible;
+ }
+ 
+ uint32_t EinkMotion::holdShow() {
+     if (mFreezeForSleep) return mConfig.sleepPhoto ? mConfig.sleepCleanPhoto : mConfig.sleepClean;
+-    if (wakeIntoPage()) return mConfig.fastMode; // the page's settle cleans it
++    // Into a reader's page: the page itself in its page waveform. The reader's next page (a GC16)
++    // takes the kernel's dither type over from this picture; FAST got type 3 from the composer (a
++    // one-shot over FAST). It goes out with the page mode as the global mode, so it gets type 0.
++    if (wakeIntoPage()) return pageWaveform(readMode());
+     return mPhotoOnPanel && mConfig.wakeModePhoto != 0 ? mConfig.wakeModePhoto : mConfig.wakeMode;
+ }
+ 
+@@ -773,6 +803,16 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+             (mConfig.ime && imeVisible);
+     const bool touchFast = mConfig.touchDown && !mTouchHoldExpired;
+     const bool wantFast = motionFast || touchFast;
++    // barsMode waiting for a wake's or unlock's one-shot (startBars): the composer has taken it,
++    // so barsMode goes in now if the status bar is still there and nobody changed the mode.
++    if (mBarsUnwritten && mConfig.readingBars && barsVisible && !holdShotPending()) {
++        mBarsUnwritten = false;
++        if (modeSerial() == mBarsBaseSerial) {
++            writeMode(mConfig.barsMode);
++        } else {
++            mBarsActive = false;
++        }
++    }
+     uint32_t current = readMode();
+     // Occasional frames under a resting finger (a cursor blink) don't extend the fast mode;
+     // the touch hold in the thread does that, for a bounded time.
+@@ -787,10 +827,12 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         mFast = false;
+         mBarsActive = false;
+     }
+-    if (!mFast && mBarsActive &&
+-        (current != mConfig.barsMode || modeSerial() != mWrittenSerial)) {
++    if (!mFast && mBarsActive && !barsOwned()) {
+         mBarsActive = false; // someone else changed the mode (another app came to the front)
++        mBarsUnwritten = false;
+     }
++    // barsMode still waiting: decided on as if it were in (the property holds the page mode).
++    if (mBarsActive && mBarsUnwritten) current = mConfig.barsMode;
+     // Reading shows pages: readers hide the status bar for them. With the status bar on screen
+     // (the reader's menu, library or settings, the notification shade) each change took a page
+     // update (a flash in CLEAN); it is drawn in barsMode instead. When the status bar goes away
+@@ -800,7 +842,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         if (mBarsActive && !wantBars) {
+             // Closing a reader menu while touching: adopt FAST directly (0 IPCs) when barsMode
+             // already equals fastMode, instead of writing barsMode -> pageMode -> fastMode.
+-            if (touchFast && mConfig.barsMode == mConfig.fastMode &&
++            if (touchFast && mConfig.barsMode == mConfig.fastMode && !mBarsUnwritten &&
+                 current == mConfig.barsMode && modeSerial() == mWrittenSerial) {
+                 mBase = mBarsBase;
+                 mWritten = mConfig.barsMode;
+@@ -840,7 +882,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     }
+     if (wantFast && !mFast && !isFast(current)) enterFast(current, now);
+     if (visualChange || damage > 0.f) {
+-        noteAntiFlickerMode(mFast ? mWritten : current, now);
++        noteAntiFlickerMode(mFast ? mWritten : mBarsUnwritten ? mBarsBase : current, now);
+     }
+     // The thread ends the fast mode once the frames stop.
+     if (mFast) mCondition.notify_one();
+@@ -1033,10 +1075,11 @@ void EinkMotion::threadLoop() {
+                 base::SetProperty(kForceModeProperty, show != 0 ? oneShot(show) : "-1");
+                 mArmedShow = show;
+             }
+-            // Waking up into a reader's page: FAST now (the one-shot above), then the usual settle
+-            // shows the page in its page waveform, in 16 greys after whole-panel FAST.
++            // Waking up into a reader's page: the page itself goes out (the one-shot above), as
++            // after a held page turn. The reader drawing it again right after (Kindle does on
++            // resume) is held and measured against it: the same page is no second update.
+             const bool intoPage = wakeIntoPage();
+-            if (intoPage) enterFast(readMode(), now);
++            if (intoPage) mPageShown = true;
+             if (mFreezeForUnlock && !(mConfig.readingBars && mBarsVisible)) {
+                 uint32_t pageBase = 0;
+                 if (mBarsActive && takeBarsBase(&pageBase)) {
+@@ -1061,7 +1104,7 @@ void EinkMotion::threadLoop() {
+                   static_cast<int>(ns2ms(now - mFreezeStart)),
+                   byScreen ? ", with the sleep screen" : "",
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "",
+-                  intoPage ? ", into the page: fast, then the page" : "");
++                  intoPage ? ", into the page" : "");
+             if (!mFreezeForSleep) {
+                 noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
+                 // A wake or unlock shown in GC16 (after the Polaroid sleep screen): the same DU
+@@ -1075,6 +1118,11 @@ void EinkMotion::threadLoop() {
+             // The wake or unlock picture went out (a GC16 over the photo, or the page's
+             // settle): later unlocks show over a clean panel. Asleep: whether it is the photo.
+             mPhotoOnPanel = mFreezeForSleep && mConfig.sleepPhoto;
++            // Awake: the composer decides about this picture's one-shot with the next composite,
++            // from the global mode as it is then (startBars holds barsMode back until it has).
++            mHoldShot = !mFreezeForSleep &&
++                    readUint(hotInfo(kHotForce, kForceModeProperty), 0) != 0xffffffffu;
++            mHoldShotSerial = forceSerial();
+             mFrozen = false;
+             mFreezeForSleep = false;
+             mFreezeForUnlock = false;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 2b969dc..0f93b4e 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -42,7 +42,7 @@ namespace android {
+ // full refresh (GC16, no ghosts of the app left under the clock); the minute updates then go
+ // out in the sleep mode (debug.sf.eink_sleep.mode, HD by default: 16 greys, no flash, and none of
+ // the composer's delayed cleans), whatever mode the user chose for apps. Waking up shows the
+-// screen in one normal update (or, back into a reader's page, FAST and then the page).
++// screen in one normal update (or, back into a reader's page, the page itself: Config::pageWake).
+ //
+ // Unlocking: system_server writes vendor.xrz.hibreak_unlock when the keyguard goes away, and the
+ // panel is held the same way until the screen behind it (home, the app) has settled, so the lock
+@@ -156,10 +156,10 @@ private:
+         uint32_t wakeModePhoto = 4;
+         nsecs_t armDelay = 0;       // .arm_ms: when the one-shot is armed during the hold
+         uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
+-        // .page_wake: waking up into a reader's full-screen page (a page mode, no status bar) is
+-        // shown like the end of a swipe, FAST at once and then the page in its page waveform,
+-        // instead of in wake_mode. NORMAL leaves the kernel's dither type 3 (1 bit) for the next
+-        // GC16, so the page after it went out in 1 bit; FAST frames leave type 5 (no dither).
++        // .page_wake: waking up into a reader's full-screen page (a page mode, no status bar) shows
++        // the page at once in its page waveform (GC16), instead of in wake_mode. The page's next
++        // GC16 takes the kernel's dither type over from it: a one-shot over FAST (the FAST wake
++        // and settle of native 0031) got type 3, and the page went out in 1 bit.
+         bool pageWake = true;
+         nsecs_t sleepQuiet = 0;      // .quiet_ms: no frame for this long = the UI has settled
+         nsecs_t sleepMin = 0;        // .min_ms / .max_ms: bounds of the freeze going to sleep
+@@ -239,8 +239,12 @@ private:
+     nsecs_t fingerReadingUntil();
+     void applySleepMode();
+     void startBars(uint32_t base);
++    // The property holds our barsMode (or the page mode while barsMode waits) as we left it.
++    bool barsOwned();
+     void endBars();
+     bool takeBarsBase(uint32_t* base);
++    // The one-shot a wake or unlock hold was let go with is not taken by the composer yet.
++    bool holdShotPending();
+     void settleBars();
+ 
+     std::mutex mMutex;
+@@ -315,6 +319,10 @@ private:
+     bool mBarsVisible = false;    // the status bar was on screen in the last composite
+     bool mBarsActive = false;     // the property holds barsMode in place of the page mode
+     uint32_t mBarsBase = 0;       // the page mode it stands in for
++    bool mBarsUnwritten = false;  // ... not yet: it waits for the hold's one-shot (startBars)
++    uint32_t mBarsBaseSerial = 0; // global_refresh_mode's serial when barsMode began to wait
++    bool mHoldShot = false;       // a wake or unlock hold was let go with a one-shot ...
++    uint32_t mHoldShotSerial = 0; // ... and the property's serial then (the composer's -1 moves it)
+     bool mTurnToBars = false;     // the status bar came up during a held page turn
+ 
+     nsecs_t mLastContent = 0;     // the last composite with a new buffer (damage > 0)

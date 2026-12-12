@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Thu, 10 Dec 2026 20:55:55 +0100
+Subject: [PATCH] sf: e-ink: FAST carries the kernel's "no dither" type, so
+ Reading pages keep their 16 greys
+
+A Reading page goes out as a GC16, and the kernel's GC16 takes over the
+dither type of the update before it when that isn't 0. FAST (0xb3, A2)
+updates record type 3, Atkinson to 1 bit: A2 itself is never dithered,
+but the GC16 after it was. So every page after a swipe, a reader's menu
+or opening the reader came out in 1 bit (jagged text, issue 18) until an
+HD update reset the type. Traced on the phone (perfetto, 2026-12-10):
+the kernel's dither threads ran for every such page and for none after
+an HD update.
+
+The composer passes the top three bits of vendor.xrz.global_refresh_mode
+to the kernel as the dither type and keeps the low 16 bits as the mode.
+FAST is now 0xa00000b3: type 5, the kernel's "no dither", which a GC16
+after it takes over, so the page keeps SurfaceFlinger's 16 greys; A2
+frames draw the same as before. Measured with debug.sf.eink_motion.mode
+set to it: no dither for the pages after swipes, tap turns, the reader's
+menu and opening Kindle; back to 1 bit when unset.
+
+One-shots carry the mode only (oneShot): the composer reads them with
+property_get_int32 and drops a negative value, and the global mode read
+back (HiBreakParts' Default) now carries the bits too.
+---
+ .../CompositionEngine/src/Output.cpp          | 12 ++++---
+ .../DisplayHardware/EinkMotion.cpp            | 35 ++++++++++++++-----
+ .../DisplayHardware/EinkMotion.h              |  9 ++---
+ 3 files changed, 38 insertions(+), 18 deletions(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 37fff4d..1bd1b43 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1711,10 +1711,12 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     // Whether the kernel would turn the next GC16 (0xb0/0x04) into 1-bit Atkinson
+     // (docs/lessons-learned.md, section 7): a GC16 reuses the dither type of the update before it
+     // (g_last_dither_type) when that is non-zero. 1-bit after NORMAL (DU), HYPER and partial A2.
+-    // Not after whole-panel FAST (A2 with auto-clean, 0xb3/0x11), measured 2026-12-02 (webcam,
+-    // checked against scripts/eink-bench/kernel_dither.py): a Reading page's GC16 after a swipe
+-    // showed 16 levels untouched, where an inherited type 3, 7 or 8 would have whitened the light
+-    // greys and drawn the last page's black areas into them. A GC16 keeps what it inherits.
++    // Not after whole-panel FAST (A2 with auto-clean, 0xb3/0x11): A2 is never dithered, and FAST
++    // carries dither type 5, the kernel's "no dither" (EinkMotion's kFastMode, HiBreakParts'
++    // Default), which a GC16 after it takes over, so a Reading page after a swipe or a menu keeps
++    // its 16 levels. Plain 0xb3 records type 3: the webcam check of 2026-12-02 that read 16 levels
++    // there was wrong (issue 18, kernel dither threads traced 2026-12-10). A GC16 keeps what it
++    // inherits.
+     static bool sKernel1Bit = true;
+     // Vendor HWC holds a GC16 one-shot for 120 ms after resetting force_global_refresh_mode to -1.
+     // Any Default/Normal frame arriving in that window would otherwise see forceMode == 0, run the
+@@ -1814,7 +1816,7 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     if (trackKernelDither && commits) {
+         switch (effectiveMode) {
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4: // HD, GL16 (Y4/none)
+-            case 0xb3: case 0x11:                                            // whole-panel A2
++            case 0xb3: case 0x11:                                // whole-panel A2, type 5
+                 sKernel1Bit = false;
+                 break;
+             case 0xb0: case 0x04:
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 794c27f..25dd1b5 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -53,6 +53,22 @@ constexpr char kInvertProperty[] = "vendor.xrz.hibreak_eink_invert";
+ constexpr char kFpsLimitProperty[] = "vendor.xrz.fps_limit";
+ constexpr char kHwcIdleProperty[] = "vendor.xrz.hwc_idle";
+ 
++// FAST as the global mode: 0xb3 (A2 with the kernel's cleanup) with dither type 5 in the top
++// three bits. The composer hands those bits to the kernel as the update's dither type and keeps
++// only the low 16 bits as the mode. A2 is never dithered either way, but the kernel remembers the
++// type of its last update, and a GC16 (a Reading page) takes that type over when it isn't 0. With
++// plain 0xb3 it was Atkinson to 1 bit (type 3): every page after a swipe, a reader's menu or
++// opening the reader went out jagged until an HD update came by (issue 18; traced 2026-12-10, the
++// kernel's dither threads ran for every such GC16 and for none after an HD update). Type 5 is the
++// kernel's "no dither" (eink_debug/global_dither 5), so the page keeps SurfaceFlinger's 16 greys.
++constexpr uint32_t kFastMode = 0xa00000b3u;
++
++// A one-shot carries the mode only: the composer reads it as a signed int, ignores a negative one
++// (dither type 4 or more) and takes the dither type from the global mode (3 over NORMAL or FAST).
++std::string oneShot(uint32_t mode) {
++    return std::to_string(mode & 0xffffu);
++}
++
+ uint32_t readUint(const prop_info* pi, uint32_t fallback) {
+     if (!pi) return fallback;
+     uint32_t value = fallback;
+@@ -139,7 +155,7 @@ void EinkMotion::reloadTunables() {
+     c.touchHold =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.touch_hold_ms", 5000));
+     c.touchGap = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.touch_gap_ms", 400));
+-    c.fastMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.mode", 0xb3);
++    c.fastMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.mode", kFastMode);
+     c.frames = std::max(2u, base::GetUintProperty<uint32_t>("debug.sf.eink_motion.frames", 3));
+     c.gap = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.gap_ms", 150));
+     // The kernel cleans up after the last FAST frame in passes that take ~600 ms; a mode change
+@@ -163,7 +179,8 @@ void EinkMotion::reloadTunables() {
+                                           "debug.sf.eink_motion.page_change_pct", 5u)) /
+             100.f;
+     c.readingBars = base::GetBoolProperty("debug.sf.eink_motion.reading_bars", true);
+-    c.barsMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_bars_mode", 0xb3);
++    c.barsMode =
++            base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_bars_mode", kFastMode);
+     if (isPageMode(c.barsMode)) c.readingBars = false;
+     c.sleep = base::GetBoolProperty("debug.sf.eink_sleep", true);
+     c.earlyWake = base::GetBoolProperty("debug.sf.eink_sleep.early_wake", true);
+@@ -261,7 +278,7 @@ void EinkMotion::releasePanel(std::unique_lock<std::mutex>& lock, bool repaint)
+ 
+ void EinkMotion::armSettleForce(uint32_t mode, nsecs_t now) {
+     mPrimeAt = 0; // this one-shot is an update after a GC16 one-shot
+-    base::SetProperty(kForceModeProperty, std::to_string(mode));
++    base::SetProperty(kForceModeProperty, oneShot(mode));
+     mSettleSerial = forceSerial();
+     mSettleArmed = now;
+ }
+@@ -428,7 +445,7 @@ void EinkMotion::releaseWithSleepScreen(nsecs_t now) {
+     // with commits allowed and the GC16 one-shot armed before disable_commit returns to 0.
+     if (!mForceArmed) {
+         const uint32_t show = holdShow();
+-        if (show != 0) base::SetProperty(kForceModeProperty, std::to_string(show));
++        if (show != 0) base::SetProperty(kForceModeProperty, oneShot(show));
+         mForceArmed = true;
+         mArmedShow = show;
+     }
+@@ -967,7 +984,7 @@ void EinkMotion::threadLoop() {
+             const nsecs_t armAt = mFreezeStart + mConfig.armDelay;
+             if (!mForceArmed && now >= armAt) {
+                 const uint32_t show = holdShow();
+-                if (show != 0) base::SetProperty(kForceModeProperty, std::to_string(show));
++                if (show != 0) base::SetProperty(kForceModeProperty, oneShot(show));
+                 mForceArmed = true;
+                 mArmedShow = show;
+             }
+@@ -1007,13 +1024,13 @@ void EinkMotion::threadLoop() {
+             }
+             if (!mForceArmed) {
+                 const uint32_t show = holdShow();
+-                if (show != 0) base::SetProperty(kForceModeProperty, std::to_string(show));
++                if (show != 0) base::SetProperty(kForceModeProperty, oneShot(show));
+                 mForceArmed = true;
+                 mArmedShow = show;
+             } else if (const uint32_t show = holdShow(); show != mArmedShow) {
+                 // The screen changed since the one-shot was armed (the status bar came or went):
+                 // armed again, still before commits are allowed.
+-                base::SetProperty(kForceModeProperty, show != 0 ? std::to_string(show) : "-1");
++                base::SetProperty(kForceModeProperty, show != 0 ? oneShot(show) : "-1");
+                 mArmedShow = show;
+             }
+             // Waking up into a reader's page: FAST now (the one-shot above), then the usual settle
+@@ -1027,13 +1044,13 @@ void EinkMotion::threadLoop() {
+                     // bar, so barsMode stood in for the page mode): put the page mode back and show
+                     // the page in its page waveform now.
+                     writeMode(pageBase);
+-                    base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(pageBase)));
++                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(pageBase)));
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 } else if (const uint32_t cur = readMode(); isPageMode(cur)) {
+                     // Direct SFPS unlock from sleep into a full-screen reader: onComposite returned
+                     // early while frozen so startBars() never ran; release in the page waveform.
+-                    base::SetProperty(kForceModeProperty, std::to_string(pageWaveform(cur)));
++                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(cur)));
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 }
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index d229e13..2b969dc 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -100,7 +100,8 @@ private:
+         // With a finger down, frames closer together than this count as motion (a slow app being
+         // dragged); a cursor blink (500 ms) doesn't (debug.sf.eink_motion.touch_gap_ms).
+         nsecs_t touchGap = 0;
+-        uint32_t fastMode = 0xb3; // debug.sf.eink_motion.mode
++        // debug.sf.eink_motion.mode: FAST with the kernel's "no dither" type (kFastMode in the .cpp)
++        uint32_t fastMode = 0xa00000b3;
+         uint32_t frames = 3;     // debug.sf.eink_motion.frames
+         nsecs_t gap = 0;         // debug.sf.eink_motion.gap_ms
+         nsecs_t end = 0;         // debug.sf.eink_motion.end_ms
+@@ -125,7 +126,7 @@ private:
+         // library or settings, the notification shade), barsMode (FAST) instead; readers show
+         // their pages full screen (debug.sf.eink_motion.reading_bars, .reading_bars_mode).
+         bool readingBars = true;
+-        uint32_t barsMode = 0xb3;
++        uint32_t barsMode = 0xa00000b3;
+         // A page in HD is shown in this waveform (debug.sf.eink_motion.page_flash, default
+         // 0xb0 GC16; 0 = in HD): no ghosting on pages, no flash for anything else.
+         uint32_t pageFlash = 0xb0;
+@@ -157,8 +158,8 @@ private:
+         uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
+         // .page_wake: waking up into a reader's full-screen page (a page mode, no status bar) is
+         // shown like the end of a swipe, FAST at once and then the page in its page waveform,
+-        // instead of in wake_mode. NORMAL leaves the kernel's dither 1-bit for the next GC16, so
+-        // the page after it went out in 1 bit; whole-panel FAST leaves it 16-level.
++        // instead of in wake_mode. NORMAL leaves the kernel's dither type 3 (1 bit) for the next
++        // GC16, so the page after it went out in 1 bit; FAST frames leave type 5 (no dither).
+         bool pageWake = true;
+         nsecs_t sleepQuiet = 0;      // .quiet_ms: no frame for this long = the UI has settled
+         nsecs_t sleepMin = 0;        // .min_ms / .max_ms: bounds of the freeze going to sleep

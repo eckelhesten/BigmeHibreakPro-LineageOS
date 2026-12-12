@@ -12,6 +12,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Point;
@@ -24,6 +25,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -63,6 +65,12 @@ public class SleepPhotoCropActivity extends Activity {
         final int pad = dp(16);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+            final Insets insets = windowInsets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+            return WindowInsets.CONSUMED;
+        });
 
         TextView hint = new TextView(this);
         hint.setText(R.string.crop_hint);
@@ -110,7 +118,10 @@ public class SleepPhotoCropActivity extends Activity {
             }
             final SleepPhoto.Crop start = crop;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed()) {
+                    if (photo != null) photo.recycle();
+                    return;
+                }
                 if (photo == null) {
                     Toast.makeText(app, R.string.sleep_photo_error, Toast.LENGTH_LONG).show();
                     cancel();
@@ -121,6 +132,12 @@ public class SleepPhotoCropActivity extends Activity {
                 mTurn.setEnabled(true);
             });
         }, "HiBreakCropLoad").start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mCrop != null) mCrop.clearPhoto();
+        super.onDestroy();
     }
 
     @Override
@@ -143,11 +160,10 @@ public class SleepPhotoCropActivity extends Activity {
         mDone.setText(R.string.sleep_photo_preparing);
         final Context app = getApplicationContext();
         new Thread(() -> {
-            boolean ok = true;
-            if (mNew) {
-                ok = SleepPhoto.newSourceFile(app).renameTo(SleepPhoto.sourceFile(app));
-            }
-            ok = ok && SleepPhoto.render(app, SleepPhoto.sourceFile(app), crop);
+            final boolean ok = SleepPhoto.render(app,
+                    mNew ? SleepPhoto.newSourceFile(app) : SleepPhoto.sourceFile(app),
+                    crop,
+                    mNew ? SleepPhoto.sourceFile(app) : null);
             if (ok && mSetStyle) {
                 Settings.System.putString(SystemSettingsStore.deviceResolver(app),
                         Keys.SLEEP_STYLE, SleepPhoto.STYLE_POLAROID);
@@ -236,6 +252,10 @@ public class SleepPhotoCropActivity extends Activity {
             setTurn(crop.rotation);
             mPending = crop.rect;
             place();
+        }
+
+        void clearPhoto() {
+            mPhoto = null;
         }
 
         /** 90 degrees clockwise, the largest centred crop again. */

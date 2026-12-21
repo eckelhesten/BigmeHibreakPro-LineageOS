@@ -1,4 +1,4 @@
-From 6a348e40104e1d7050c70ca8040426dd978347fe Mon Sep 17 00:00:00 2001
+From f073335a65735bfa2bb11ef7b5fc0784198b9cce Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Fri, 4 Dec 2026 16:59:27 +0000
 Subject: [PATCH] Sync inactive-slot firmware before switching A/B slot on
@@ -7,10 +7,10 @@ Subject: [PATCH] Sync inactive-slot firmware before switching A/B slot on
 Change-Id: I68f0a3bf6ace54f526985615633559b5702aae1f
 ---
  Android.bp                                    |   1 +
- payload_consumer/firmware_sync.cc             | 373 ++++++++++++++++++
+ payload_consumer/firmware_sync.cc             | 371 ++++++++++++++++++
  payload_consumer/firmware_sync.h              |  33 ++
  payload_consumer/postinstall_runner_action.cc |  29 +-
- 4 files changed, 432 insertions(+), 4 deletions(-)
+ 4 files changed, 430 insertions(+), 4 deletions(-)
  create mode 100644 payload_consumer/firmware_sync.cc
  create mode 100644 payload_consumer/firmware_sync.h
 
@@ -28,10 +28,10 @@ index b8aa436..95436b0 100644
          "payload_consumer/verity_writer_android.cc",
 diff --git a/payload_consumer/firmware_sync.cc b/payload_consumer/firmware_sync.cc
 new file mode 100644
-index 0000000..4b4f59a
+index 0000000..a78c2ae
 --- /dev/null
 +++ b/payload_consumer/firmware_sync.cc
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,371 @@
 +//
 +// Copyright (C) 2026 The LineageOS Project
 +//
@@ -263,19 +263,6 @@ index 0000000..4b4f59a
 +  }
 +
 +  const uint64_t copy_len = std::min(src_size, dst_size);
-+  for (uint64_t off = copy_len; off < src_size;) {
-+    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, src_size - off));
-+    if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
-+      *error_out = src_path + " tail: " + io_err;
-+      return false;
-+    }
-+    if (HasAnyNonZero(src_buf.data(), n)) {
-+      *error_out = std::string(name) + src_suffix + " has non-zero data past dst size";
-+      return false;
-+    }
-+    off += n;
-+  }
-+
 +  SHA256_CTX src_ctx;
 +  SHA256_Init(&src_ctx);
 +
@@ -311,6 +298,19 @@ index 0000000..4b4f59a
 +    return false;
 +  }
 +
++  for (uint64_t off = copy_len; off < src_size;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, src_size - off));
++    if (!PreadExact(src_fd.get(), src_buf.data(), n, off, &io_err)) {
++      *error_out = src_path + " tail: " + io_err;
++      return false;
++    }
++    if (HasAnyNonZero(src_buf.data(), n)) {
++      *error_out = std::string(name) + src_suffix + " has non-zero data past dst size";
++      return false;
++    }
++    off += n;
++  }
++
 +  for (uint64_t off = copy_len; off < dst_size;) {
 +    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, dst_size - off));
 +    if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
@@ -327,40 +327,38 @@ index 0000000..4b4f59a
 +    off += n;
 +  }
 +
++  if (written > 0 && fsync(dst_fd.get()) != 0) {
++    *error_out = dst_path + " fsync failed: " + strerror(errno);
++    return false;
++  }
++  (void)posix_fadvise(dst_fd.get(), 0, 0, POSIX_FADV_DONTNEED);
++
 +  uint8_t src_digest[SHA256_DIGEST_LENGTH];
 +  SHA256_Final(src_digest, &src_ctx);
 +
-+  if (written > 0) {
-+    if (fsync(dst_fd.get()) != 0) {
-+      *error_out = dst_path + " fsync failed: " + strerror(errno);
++  SHA256_CTX dst_ctx;
++  SHA256_Init(&dst_ctx);
++  for (uint64_t off = 0; off < copy_len;) {
++    const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
++    if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
++      *error_out = dst_path + " verify: " + io_err;
 +      return false;
 +    }
-+    (void)posix_fadvise(dst_fd.get(), 0, 0, POSIX_FADV_DONTNEED);
++    SHA256_Update(&dst_ctx, dst_buf.data(), n);
++    off += n;
++  }
++  uint8_t dst_digest[SHA256_DIGEST_LENGTH];
++  SHA256_Final(dst_digest, &dst_ctx);
 +
-+    SHA256_CTX dst_ctx;
-+    SHA256_Init(&dst_ctx);
-+    for (uint64_t off = 0; off < copy_len;) {
-+      const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, copy_len - off));
-+      if (!PreadExact(dst_fd.get(), dst_buf.data(), n, off, &io_err)) {
-+        *error_out = dst_path + " verify: " + io_err;
-+        return false;
-+      }
-+      SHA256_Update(&dst_ctx, dst_buf.data(), n);
-+      off += n;
-+    }
-+    uint8_t dst_digest[SHA256_DIGEST_LENGTH];
-+    SHA256_Final(dst_digest, &dst_ctx);
-+
-+    if (memcmp(src_digest, dst_digest, SHA256_DIGEST_LENGTH) != 0) {
-+      *error_out = std::string(name) + dst_suffix + " SHA-256 verification failed";
-+      return false;
-+    }
++  if (memcmp(src_digest, dst_digest, SHA256_DIGEST_LENGTH) != 0) {
++    *error_out = std::string(name) + dst_suffix + " SHA-256 verification failed";
++    return false;
 +  }
 +
 +  *bytes_written_out = written;
 +  LOG(INFO) << "FirmwareSync: " << name << src_suffix << "->" << dst_suffix
 +            << " (" << src_size << "->" << dst_size << " B, wrote " << written
-+            << " B, sha256=" << HexPrefix(src_digest) << ")";
++            << " B, sha256=" << HexPrefix(dst_digest) << ")";
 +  return true;
 +}
 +
@@ -493,5 +491,5 @@ index 23f16e1..43a265f 100644
          hardware_->SetWarmReset(true);
          // Sets the vbmeta digest for the other slot to boot into.
 -- 
-2.50.1 (Apple Git-155)
+2.43.0
 

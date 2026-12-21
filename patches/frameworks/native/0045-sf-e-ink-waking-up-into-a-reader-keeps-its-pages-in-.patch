@@ -40,19 +40,19 @@ release, the lock screen, an unlock, and Default-mode wakes (unchanged).
  2 files changed, 76 insertions(+), 20 deletions(-)
 
 diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
-index 25dd1b5..2d4e9ea 100644
+index f3d5fa2..701c701 100644
 --- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
 +++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
-@@ -261,6 +261,8 @@ void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
+@@ -265,6 +265,8 @@ void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
      mBase = base;
-     mWritten = mConfig.fastMode;
+     mWritten = fastModeFor(base);
      writeMode(mWritten);
 +    // barsMode, if it was waiting (startBars), comes with the end of the motion (settleBars).
 +    mBarsUnwritten = false;
      mFast = true;
      mMotionEnd = now;
      mTouchHoldSince = 0;
-@@ -313,27 +315,52 @@ void EinkMotion::startBars(uint32_t base) {
+@@ -325,27 +327,52 @@ void EinkMotion::startBars(uint32_t base) {
      // app, FAST. The page mode comes back with the next full-screen page.
      mBarsBase = base;
      mBarsActive = true;
@@ -107,7 +107,7 @@ index 25dd1b5..2d4e9ea 100644
  void EinkMotion::settleBars() {
      // The motion ended (mBase is about to be put back): in the mode the status bar asks for now.
      if (mBarsActive && mBase == mConfig.barsMode && !(mConfig.readingBars && mBarsVisible)) {
-@@ -369,15 +396,18 @@ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
+@@ -381,15 +408,18 @@ void EinkMotion::beginTurnHold(uint32_t turnBase, nsecs_t now) {
  }
  
  bool EinkMotion::wakeIntoPage() {
@@ -131,7 +131,7 @@ index 25dd1b5..2d4e9ea 100644
      return mPhotoOnPanel && mConfig.wakeModePhoto != 0 ? mConfig.wakeModePhoto : mConfig.wakeMode;
  }
  
-@@ -773,6 +803,16 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+@@ -785,6 +815,16 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
              (mConfig.ime && imeVisible);
      const bool touchFast = mConfig.touchDown && !mTouchHoldExpired;
      const bool wantFast = motionFast || touchFast;
@@ -148,7 +148,7 @@ index 25dd1b5..2d4e9ea 100644
      uint32_t current = readMode();
      // Occasional frames under a resting finger (a cursor blink) don't extend the fast mode;
      // the touch hold in the thread does that, for a bounded time.
-@@ -787,10 +827,12 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+@@ -799,10 +839,12 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
          mFast = false;
          mBarsActive = false;
      }
@@ -163,16 +163,16 @@ index 25dd1b5..2d4e9ea 100644
      // Reading shows pages: readers hide the status bar for them. With the status bar on screen
      // (the reader's menu, library or settings, the notification shade) each change took a page
      // update (a flash in CLEAN); it is drawn in barsMode instead. When the status bar goes away
-@@ -800,7 +842,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+@@ -812,7 +854,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
          if (mBarsActive && !wantBars) {
              // Closing a reader menu while touching: adopt FAST directly (0 IPCs) when barsMode
-             // already equals fastMode, instead of writing barsMode -> pageMode -> fastMode.
--            if (touchFast && mConfig.barsMode == mConfig.fastMode &&
-+            if (touchFast && mConfig.barsMode == mConfig.fastMode && !mBarsUnwritten &&
+             // already equals Reading's FAST, instead of writing barsMode -> pageMode -> FAST.
+-            if (touchFast && mConfig.barsMode == fastModeFor(mBarsBase) &&
++            if (touchFast && mConfig.barsMode == fastModeFor(mBarsBase) && !mBarsUnwritten &&
                  current == mConfig.barsMode && modeSerial() == mWrittenSerial) {
                  mBase = mBarsBase;
                  mWritten = mConfig.barsMode;
-@@ -840,7 +882,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+@@ -852,7 +894,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
      }
      if (wantFast && !mFast && !isFast(current)) enterFast(current, now);
      if (visualChange || damage > 0.f) {
@@ -181,7 +181,7 @@ index 25dd1b5..2d4e9ea 100644
      }
      // The thread ends the fast mode once the frames stop.
      if (mFast) mCondition.notify_one();
-@@ -1033,10 +1075,11 @@ void EinkMotion::threadLoop() {
+@@ -1045,10 +1087,11 @@ void EinkMotion::threadLoop() {
                  base::SetProperty(kForceModeProperty, show != 0 ? oneShot(show) : "-1");
                  mArmedShow = show;
              }
@@ -196,7 +196,7 @@ index 25dd1b5..2d4e9ea 100644
              if (mFreezeForUnlock && !(mConfig.readingBars && mBarsVisible)) {
                  uint32_t pageBase = 0;
                  if (mBarsActive && takeBarsBase(&pageBase)) {
-@@ -1061,7 +1104,7 @@ void EinkMotion::threadLoop() {
+@@ -1073,7 +1116,7 @@ void EinkMotion::threadLoop() {
                    static_cast<int>(ns2ms(now - mFreezeStart)),
                    byScreen ? ", with the sleep screen" : "",
                    mFingerHeld ? " (waited for the fingerprint sensor)" : "",
@@ -205,7 +205,7 @@ index 25dd1b5..2d4e9ea 100644
              if (!mFreezeForSleep) {
                  noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
                  // A wake or unlock shown in GC16 (after the Polaroid sleep screen): the same DU
-@@ -1075,6 +1118,11 @@ void EinkMotion::threadLoop() {
+@@ -1087,6 +1130,11 @@ void EinkMotion::threadLoop() {
              // The wake or unlock picture went out (a GC16 over the photo, or the page's
              // settle): later unlocks show over a clean panel. Asleep: whether it is the photo.
              mPhotoOnPanel = mFreezeForSleep && mConfig.sleepPhoto;
@@ -218,7 +218,7 @@ index 25dd1b5..2d4e9ea 100644
              mFreezeForSleep = false;
              mFreezeForUnlock = false;
 diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
-index 2b969dc..0f93b4e 100644
+index 65f8c8e..580d85f 100644
 --- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
 +++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
 @@ -42,7 +42,7 @@ namespace android {
@@ -230,7 +230,7 @@ index 2b969dc..0f93b4e 100644
  //
  // Unlocking: system_server writes vendor.xrz.hibreak_unlock when the keyguard goes away, and the
  // panel is held the same way until the screen behind it (home, the app) has settled, so the lock
-@@ -156,10 +156,10 @@ private:
+@@ -158,10 +158,10 @@ private:
          uint32_t wakeModePhoto = 4;
          nsecs_t armDelay = 0;       // .arm_ms: when the one-shot is armed during the hold
          uint32_t wakeMode = 0xb2;    // .wake_mode: one-shot mode for the first picture awake
@@ -245,7 +245,7 @@ index 2b969dc..0f93b4e 100644
          bool pageWake = true;
          nsecs_t sleepQuiet = 0;      // .quiet_ms: no frame for this long = the UI has settled
          nsecs_t sleepMin = 0;        // .min_ms / .max_ms: bounds of the freeze going to sleep
-@@ -239,8 +239,12 @@ private:
+@@ -242,8 +242,12 @@ private:
      nsecs_t fingerReadingUntil();
      void applySleepMode();
      void startBars(uint32_t base);
@@ -258,7 +258,7 @@ index 2b969dc..0f93b4e 100644
      void settleBars();
  
      std::mutex mMutex;
-@@ -315,6 +319,10 @@ private:
+@@ -318,6 +322,10 @@ private:
      bool mBarsVisible = false;    // the status bar was on screen in the last composite
      bool mBarsActive = false;     // the property holds barsMode in place of the page mode
      uint32_t mBarsBase = 0;       // the page mode it stands in for
@@ -269,3 +269,6 @@ index 2b969dc..0f93b4e 100644
      bool mTurnToBars = false;     // the status bar came up during a held page turn
  
      nsecs_t mLastContent = 0;     // the last composite with a new buffer (damage > 0)
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,713 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Sun, 13 Dec 2026 15:13:47 +0100
+Subject: [PATCH] surfaceflinger: e-ink: Reading keeps its page under overlays
+ and cleans on exit
+
+Reading (a page mode) is for pages that are redrawn by their own update only,
+with text in 16 greys until the next page. Three things broke that:
+
+- A heads-up notification makes the notification shade visible, which
+  switched the page to barsMode (FAST): the whole page was rendered again
+  with FAST's grey calibration and A2 redrew it, and when the heads-up went
+  away the page came back as a GC16 flash. The volume dialog's first frame
+  could start a page-turn hold and come out as a GC16 page; its removal
+  changes no buffer and never reached the panel.
+- FAST over a page (a finger on the volume slider, a reader's menu in
+  barsMode) rendered the page with FAST's tone curve and level map, so every
+  grey of it changed and A2 drew all of it again.
+- Leaving Reading: FAST and DU over the page's 16 greys leave their ghost on
+  the next screen.
+
+SurfaceFlinger now passes EinkMotion a Frame: the page's own damage (the
+owner uid of the lowest visible buffer layer over 90 % of the panel, not the
+wallpaper), the status bar apart from the shade, and whether a layer changed
+other than by a repaint. In Reading:
+
+- Only the page's own damage starts a page-turn hold or counts as motion;
+  overlays go out in HD as they come. The shade alone doesn't start barsMode
+  (the status bar or a shade pulled open by a finger does). A window over the
+  page going away goes out with an HD one-shot.
+- FAST and barsMode over a page render it with the page mode's pass
+  (Output::setEinkPagePass), until the page itself changes by half the panel.
+  FAST that changed nothing of the page and showed no shade ends without a
+  settle (no GC16).
+- Leaving Reading arms one GC16 one-shot (4, as the Refresh tile, with its DU
+  prime) once the next screen has been still for 300 ms, past the
+  composer's anti-flicker recommit, with no finger down, within 3 s.
+
+Tunables: debug.sf.eink_motion.reading_overlays, .reading_page_pass,
+.reading_exit (0 = none), .reading_exit_quiet_ms, .reading_exit_max_ms.
+All three off is the previous behaviour.
+---
+ .../include/compositionengine/impl/Output.h   |   4 +
+ .../CompositionEngine/src/Output.cpp          |  16 +-
+ .../DisplayHardware/EinkMotion.cpp            | 201 ++++++++++++++++--
+ .../DisplayHardware/EinkMotion.h              |  82 ++++++-
+ services/surfaceflinger/SurfaceFlinger.cpp    |  68 ++++--
+ 5 files changed, 331 insertions(+), 40 deletions(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index 3c67ee9..9971392 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -159,6 +159,10 @@ public:
+     // E-ink: the panel's page tracking for the next composition (EinkMotion), its
+     // renderengine::EinkSettings::track: 0 = none, 1 = keep, 2 = measure, 3 = forget.
+     static void setEinkPageTracking(int32_t track);
++    // E-ink: FAST over a Reading page (EinkMotion): whole-panel A2 frames get the page mode's
++    // 16-level pass (its tone curve, no FAST level map) instead of FAST's grey calibration, so
++    // the page's pixels stay what the panel shows and A2 doesn't drive them.
++    static void setEinkPagePass(bool pagePass);
+ protected:
+     mutable int32_t mLastEinkDamagePad = 0;
+     virtual renderengine::DisplaySettings generateClientCompositionDisplaySettings(
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index cc842da..97c680a 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1671,6 +1671,8 @@ std::atomic<bool> sEinkNewContent{true};
+ // The panel's page tracking for the next composition, from EinkMotion
+ // (Output::setEinkPageTracking, renderengine::EinkSettings::track).
+ std::atomic<int32_t> sEinkPageTracking{0};
++// FAST over a Reading page (Output::setEinkPagePass).
++std::atomic<bool> sEinkPagePass{false};
+ 
+ // The pass for this frame, and whether the client-target damage is padded by its reach.
+ struct EinkFrame {
+@@ -1778,7 +1780,15 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+                 // Only the whole-panel A2 path is undithered: partial A2 (0x10) and HYPER
+                 // (0xb7) get the kernel's 1-bit Atkinson.
+                 const bool a2 = effectiveMode == 0xb3 || effectiveMode == 0x11;
+-                if (a2 && (greys == 1 || greys == 2 || (greys == 3 && s.mode == 1))) {
++                if (a2 && sEinkPagePass.load(std::memory_order_relaxed)) {
++                    // Over a Reading page (EinkMotion: a finger on the volume slider, a reader's
++                    // menu): the page as its page mode drew it, the same pixels. With FAST's
++                    // curve and level map every grey of the page changed, and A2 drew the whole
++                    // page again in its two levels. The whole-panel A2 path works from each
++                    // pixel's change, so an unchanged page should keep its 16 greys (not yet
++                    // measured on the panel: docs/lessons-learned.md, section 14).
++                    s.mode = 2;
++                } else if (a2 && (greys == 1 || greys == 2 || (greys == 3 && s.mode == 1))) {
+                     s.mode = 2;
+                     s.gamma16 = t.gammaFast;
+                     s.levelMap = t.levelMapFast;
+@@ -1921,6 +1931,10 @@ void Output::setEinkPageTracking(int32_t track) {
+     sEinkPageTracking.store(track, std::memory_order_relaxed);
+ }
+ 
++void Output::setEinkPagePass(bool pagePass) {
++    sEinkPagePass.store(pagePass, std::memory_order_relaxed);
++}
++
+ void Output::applyEinkEnhance(renderengine::DisplaySettings& settings, bool trackKernelDither,
+                               int32_t* outDamagePad) {
+     const EinkFrame frame = getEinkSettings(trackKernelDither);
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 701c701..0c3958a 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -186,6 +186,13 @@ void EinkMotion::reloadTunables() {
+     c.barsMode = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_bars_mode",
+                                                  kReadingFastMode);
+     if (isPageMode(c.barsMode)) c.readingBars = false;
++    c.overlays = base::GetBoolProperty("debug.sf.eink_motion.reading_overlays", true);
++    c.pagePass = base::GetBoolProperty("debug.sf.eink_motion.reading_page_pass", true);
++    c.readingExit = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_exit", 4);
++    c.readingExitQuiet = ms2ns(
++            base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_exit_quiet_ms", 300));
++    c.readingExitMax = ms2ns(
++            base::GetUintProperty<uint32_t>("debug.sf.eink_motion.reading_exit_max_ms", 3000));
+     c.sleep = base::GetBoolProperty("debug.sf.eink_sleep", true);
+     c.earlyWake = base::GetBoolProperty("debug.sf.eink_sleep.early_wake", true);
+     c.sleepMode = base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.mode", 0xb1);
+@@ -262,6 +269,14 @@ bool EinkMotion::ownsMode(uint32_t written, uint32_t serial) {
+ 
+ void EinkMotion::enterFast(uint32_t base, nsecs_t now) {
+     mPrimeAt = 0; // these frames are the first update after a GC16 one-shot
++    // Over a page on the panel (a finger on the volume slider, a heads-up or the shade; or on the
++    // page itself): the page keeps its pixels (Output::setEinkPagePass) until it changes itself,
++    // and the settle decides by what changed (threadLoop). FAST in a reader's menu keeps the
++    // menu's page pass.
++    mMotionOverPage = isPageMode(base) && mPageShown && !mBarsActive;
++    mPagePass = mMotionOverPage || (mBarsActive && mPagePass);
++    mMotionChrome = mBarsVisible;
++    mMotionPage = 0.f;
+     mBase = base;
+     mWritten = fastModeFor(base);
+     writeMode(mWritten);
+@@ -327,6 +342,8 @@ void EinkMotion::startBars(uint32_t base) {
+     // app, FAST. The page mode comes back with the next full-screen page.
+     mBarsBase = base;
+     mBarsActive = true;
++    // A menu over a page on the panel: the page keeps its pixels under it.
++    mPagePass = mPageShown;
+     // Right after a wake or unlock (the notification shade is still on screen as the panel is
+     // let go): the composer takes that hold's one-shot with the next composite and, over NORMAL
+     // or FAST, gives it dither type 3, which the reader's next page (a GC16) takes over. So
+@@ -375,10 +392,16 @@ bool EinkMotion::holdShotPending() {
+ 
+ void EinkMotion::settleBars() {
+     // The motion ended (mBase is about to be put back): in the mode the status bar asks for now.
++    // Reading's overlays: the shade without the status bar is the reader's menu only when the
++    // motion was the shade's alone (pulled open by a finger); a page that moved under a heads-up
++    // settles as a page, the heads-up with it.
++    const bool barsNow = mConfig.overlays
++            ? mStatusBarVisible || (mBarsVisible && mMotionPage <= 0.f)
++            : mBarsVisible;
+     if (mBarsActive && mBase == mConfig.barsMode && !(mConfig.readingBars && mBarsVisible)) {
+         mBase = mBarsBase; // back to a full-screen page: it settles clean
+         mBarsActive = false;
+-    } else if (!mBarsActive && mConfig.readingBars && mBarsVisible && isPageMode(mBase)) {
++    } else if (!mBarsActive && mConfig.readingBars && barsNow && isPageMode(mBase)) {
+         mBarsBase = mBase;
+         mBarsActive = true;
+         mBase = mConfig.barsMode;
+@@ -471,7 +494,12 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     mScreenReadyAt = 0;
+     mScreenSafeAt = 0;
+     mRepaintPending = false;
+-    if (asleep) mPageShown = false;
++    if (asleep) {
++        mPageShown = false;
++        // The sleep screen goes out in a GC16 of its own: no Reading picture to clean after it.
++        mReadingOnPanel = false;
++        mExitSince = 0;
++    }
+     ALOGI("%s: panel held", asleep ? "going to sleep" : "waking up");
+ }
+ 
+@@ -621,6 +649,12 @@ void EinkMotion::forceWatcherLoop() {
+         if (value == 0xffffffffu || (value & 0xffffu) != 4u) continue;
+         std::lock_guard lock(mMutex);
+         reloadConfigIfChanged();
++        // Someone else's GC16 (a manual refresh) cleans what Reading left on the panel; our own
++        // exit one-shot cleared these already.
++        if (!mFrozen && !mAsleep && !readingNow()) {
++            mReadingOnPanel = false;
++            mExitSince = 0;
++        }
+         // Our own GC16s (the sleep screen) are written during holds, which end in a one-shot.
+         if (mConfig.prime <= 0 || mFrozen || mAsleep || mConfig.asleep) continue;
+         const nsecs_t now = systemTime();
+@@ -669,16 +703,44 @@ void EinkMotion::onComposed(float changed) {
+     mCondition.notify_one();
+ }
+ 
+-void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
+-                             bool visualChange) {
++bool EinkMotion::readingNow() {
++    return isPageMode(readMode()) || (mFast && isPageMode(mBase)) || mBarsActive ||
++            (mFrozen && mFreezeForTurn);
++}
++
++void EinkMotion::onComposite(const Frame& frame) {
+     std::lock_guard lock(mMutex);
+     mComposePending = true;
+-    compositeLocked(imeVisible, damage, barsVisible, sleepScreen, visualChange);
++    compositeLocked(frame);
+     // A picture shown outside a page mode (FAST, a reader's menu, Default), while asleep
+     // (sleepMode is HD = 0xb1, which is a page mode), or held for sleep, waking up or unlocking
+     // (those go out in their own one-shot): the panel no longer shows a page.
+     const bool pageMode = isPageMode(readMode());
+     if (!pageMode || mAsleep || (mFrozen && !mFreezeForTurn)) mPageShown = false;
++    // FAST and a reader's menu over a page render it with the page mode's pass (Config::pagePass).
++    compositionengine::impl::Output::setEinkPagePass(mConfig.pagePass && mPagePass && !mAsleep &&
++                                                     (mFast || mBarsActive));
++    // Leaving Reading (Config::readingExit): not asleep, and not during a sleep, wake or unlock
++    // hold (those end in a one-shot of their own; asleep, the sleep screen's GC16 cleans).
++    if (!mAsleep && !(mFrozen && !mFreezeForTurn)) {
++        const nsecs_t now = mLastComposite;
++        if (readingNow()) {
++            mExitSince = 0;
++            mReadingOnPanel = true;
++        } else if (mReadingOnPanel) {
++            mReadingOnPanel = false;
++            if (mConfig.readingExit != 0) {
++                mExitSince = now;
++                mExitActive = now;
++                ALOGI("left Reading: the next screen in 0x%x once it is still",
++                      mConfig.readingExit);
++                mCondition.notify_one();
++            }
++        } else if (mExitSince != 0 &&
++                   (frame.damage >= mConfig.minArea || mConfig.touchDown || mFast)) {
++            mExitActive = now;
++        }
++    }
+     // Page tracking for this composition (onComposed): while the panel shows a page, the composed
+     // picture is kept as the reference and a frame of a held page turn is measured against it.
+     // Otherwise the reference is unknown, so the next page turn is a full page update: unchanged
+@@ -690,14 +752,26 @@ void EinkMotion::onComposite(bool imeVisible, float damage, bool barsVisible, bo
+     compositionengine::impl::Output::setEinkPageTracking(track);
+ }
+ 
+-void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
+-                                   bool visualChange) {
++void EinkMotion::compositeLocked(const Frame& frame) {
++    const bool imeVisible = frame.imeVisible;
++    const float damage = frame.damage;
++    const bool barsVisible = frame.barsVisible;
+     reloadConfigIfChanged();
+     const nsecs_t now = systemTime();
+     const nsecs_t prevComposite = mLastComposite;
+     mLastComposite = now;
+     if (damage > 0.f) mLastContent = now;
+     mBarsVisible = barsVisible;
++    mStatusBarVisible = frame.statusBarVisible;
++    // Reading's overlays: in Reading, only the page's own damage is a page turn or motion; what
++    // others draw over it (a heads-up, the volume dialog) is not. Unknown: all of it.
++    const bool reading = mConfig.overlays && frame.pageDamage >= 0.f && readingNow();
++    const float pageShare = reading ? std::min(damage, frame.pageDamage) : damage;
++    // The shade alone doesn't make a page the reader's menu (a heads-up over a page), but it
++    // keeps a menu that is up (the shade pulled open over the page goes there at its settle).
++    const bool menuVisible = !mConfig.overlays
++            ? barsVisible
++            : frame.statusBarVisible || (barsVisible && mBarsActive);
+     if (!mConfig.sleep && mAsleep) {
+         if (mFrozen) {
+             base::SetProperty(kDisableCommitProperty, "0");
+@@ -750,7 +824,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+             mConfig.touchEnabled && mLastTouch != 0 && now - mLastTouch <= mConfig.touchRecent;
+     // Small changes (a video, an animated ad, a spinner) are not motion; bufferless composites
+     // (damage == 0) never count even right after a tap.
+-    const bool counts = damage >= mConfig.minArea || (damage > 0.f && touchRecent);
++    const bool counts = pageShare >= mConfig.minArea || (pageShare > 0.f && touchRecent);
+     const bool inCadence = mLastFrame != 0 && now - mLastFrame <= mConfig.gap;
+     const bool touchCadence = mLastFrame != 0 && now - mLastFrame <= mConfig.touchGap;
+     if (counts) {
+@@ -773,7 +847,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         // frame before it and any pending pre-sleep anti-flicker recommit are old enough. Wake and
+         // unlock holds keep their existing timer/SFPS rules.
+         if (mConfig.screenRelease && mFreezeForSleep) {
+-            if (!sleepScreen) {
++            if (!frame.sleepScreen) {
+                 mScreenReadyAt = 0;
+                 mScreenSafeAt = 0;
+             } else if (mScreenReadyAt == 0) {
+@@ -795,7 +869,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         }
+         // The status bar came up during the hold (a tap that opens the reader's menu, not a page
+         // turn): show it at once, FAST.
+-        if (mFreezeForTurn && mConfig.readingBars && barsVisible) mTurnToBars = true;
++        if (mFreezeForTurn && mConfig.readingBars && menuVisible) mTurnToBars = true;
+         // The thread lets the panel go once the frames stop.
+         mCondition.notify_one();
+         return;
+@@ -850,7 +924,7 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     // update (a flash in CLEAN); it is drawn in barsMode instead. When the status bar goes away
+     // again (the menu closes), the page comes back in one update.
+     if (!mFast) {
+-        const bool wantBars = mConfig.readingBars && barsVisible;
++        const bool wantBars = mConfig.readingBars && menuVisible;
+         if (mBarsActive && !wantBars) {
+             // Closing a reader menu while touching: adopt FAST directly (0 IPCs) when barsMode
+             // already equals Reading's FAST, instead of writing barsMode -> pageMode -> FAST.
+@@ -862,6 +936,11 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+                 mFast = true;
+                 mMotionEnd = now;
+                 mTouchHoldSince = 0;
++                // The page comes back after the menu: it settles as a page. Its pixels stay as the
++                // menu had them (mPagePass) until it changes itself.
++                mMotionOverPage = false;
++                mMotionChrome = true;
++                mMotionPage = 0.f;
+                 noteAntiFlickerMode(mWritten, now);
+                 mCondition.notify_one();
+                 return;
+@@ -885,7 +964,9 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+     // with the keyboard up, or for the repaint that shows a hold (no new content).
+     // Only a change of at least min_area_pct: within touch_recent_ms of a tap any frame counts as
+     // motion, and a cursor or a progress line then held the panel and came out as a GC16 page.
+-    if (!mFast && damage > 0.f && damage >= mConfig.minArea && !touchFast &&
++    // The page's own change only (Config::overlays): a heads-up or the volume dialog over the
++    // page goes out in the page mode as it comes.
++    if (!mFast && pageShare > 0.f && pageShare >= mConfig.minArea && !touchFast &&
+         !(mConfig.ime && imeVisible) &&
+         mConfig.cleanHold > 0 && mConfig.sleep && isPageMode(current) &&
+         now - mTurnReleased > ms2ns(150)) {
+@@ -893,13 +974,80 @@ void EinkMotion::compositeLocked(bool imeVisible, float damage, bool barsVisible
+         return;
+     }
+     if (wantFast && !mFast && !isFast(current)) enterFast(current, now);
+-    if (visualChange || damage > 0.f) {
++    if (mFast) {
++        // What this FAST did, for its settle (threadLoop): the page's own change, the shade.
++        mMotionPage += pageShare;
++        if (barsVisible) mMotionChrome = true;
++    }
++    // The page itself changed (a scroll, the reader's library over its page): FAST's own greys
++    // from here on.
++    if ((mFast || mBarsActive) && pageShare >= 0.5f) mPagePass = false;
++    // A window over a page going away (a heads-up, the volume dialog) changes no buffer, and the
++    // composer skips such a picture: it goes out with a one-shot in the page mode (HD), unless
++    // another one-shot is waiting.
++    if (reading && !mFast && !mBarsActive && damage <= 0.f && frame.layerChange &&
++        isPageMode(current) && mConfig.settleForce &&
++        readUint(hotInfo(kHotForce, kForceModeProperty), 0) == 0xffffffffu) {
++        armSettleForce(current, now);
++    }
++    if (frame.visualChange || damage > 0.f) {
+         noteAntiFlickerMode(mFast ? mWritten : mBarsUnwritten ? mBarsBase : current, now);
+     }
+     // The thread ends the fast mode once the frames stop.
+     if (mFast) mCondition.notify_one();
+ }
+ 
++void EinkMotion::readingExitLocked(std::unique_lock<std::mutex>& lock) {
++    // Reading was left with its page on the panel (onComposite): FAST and DU over the page's 16
++    // greys leave their ghost on the next screen. Once that screen has been still for
++    // reading_exit_quiet_ms, it goes out once more in reading_exit (a GC16): one flash, as when a
++    // Kindle closes its book. Not while a finger is down, not into the composer's anti-flicker
++    // recommit of the last FAST or DU frame (it would run into the GC16, as it did into the sleep
++    // screen's: antiflicker_quiet_ms), and not at all if the screen is still busy
++    // reading_exit_max_ms after leaving (a flash long after the exit would come from nowhere).
++    const nsecs_t now = systemTime();
++    const nsecs_t until = mExitSince + mConfig.readingExitMax;
++    if (now >= until) {
++        ALOGI("left Reading: still busy after %d ms, not cleaned",
++              static_cast<int>(ns2ms(now - mExitSince)));
++        mExitSince = 0;
++        return;
++    }
++    nsecs_t due = mExitActive + mConfig.readingExitQuiet;
++    if (mLastAntiFlickerFrame != 0) {
++        due = std::max(due, mLastAntiFlickerFrame + mConfig.antiFlickerQuiet);
++    }
++    if (now < due) {
++        mCondition.wait_for(lock, std::chrono::nanoseconds(std::min(due, until) - now));
++        return;
++    }
++    // A one-shot of someone else's still waiting for the composer (a settle, a manual refresh):
++    // that update goes first, and the screen has to be still after it.
++    if (readUint(hotInfo(kHotForce, kForceModeProperty), 0) != 0xffffffffu) {
++        mExitActive = now;
++        mCondition.wait_for(lock, std::chrono::nanoseconds(
++                                          std::min(now + mConfig.readingExitQuiet, until) - now));
++        return;
++    }
++    if (mConfig.touchEnabled && touchDownNow()) {
++        // Until the lift (signalWatcherLoop wakes us), then still for the quiet time.
++        mCondition.wait_for(lock, std::chrono::nanoseconds(until - now));
++        mExitActive = systemTime();
++        return;
++    }
++    const nsecs_t since = mExitSince;
++    mExitSince = 0;
++    armSettleForce(mConfig.readingExit, now);
++    noteAntiFlickerMode(mConfig.readingExit, now);
++    mLastFrame = 0; // the repaint must not count as motion
++    ALOGI("left Reading: the next screen in 0x%x, %d ms after leaving", mConfig.readingExit,
++          static_cast<int>(ns2ms(now - since)));
++    const auto repaint = mRepaint;
++    lock.unlock();
++    if (repaint) repaint();
++    lock.lock();
++}
++
+ void EinkMotion::threadLoop() {
+     std::unique_lock lock(mMutex);
+     while (true) {
+@@ -977,8 +1125,11 @@ void EinkMotion::threadLoop() {
+             const bool toFast = moving && !isFast(mTurnBase);
+             if (toFast) {
+                 // Longer motion (an animated scroll, a finger): FAST from here, then the usual
+-                // settle into the page mode.
++                // settle into the page mode. The page itself moves: FAST's own greys, and the
++                // settle is a page.
+                 enterFast(mTurnBase, now);
++                mMotionOverPage = false;
++                mPagePass = false;
+                 armSettleForce(mConfig.fastMode, now);
+                 noteAntiFlickerMode(mConfig.fastMode, now);
+             }
+@@ -1147,6 +1298,10 @@ void EinkMotion::threadLoop() {
+             releasePanel(lock, /*repaint=*/true);
+             continue;
+         }
++        if (mExitSince != 0 && !mFast) {
++            readingExitLocked(lock);
++            continue;
++        }
+         if (mPrimeAt != 0 && !mFast) {
+             // After a manual GC16: the same picture once in DU, so the next FAST update is not
+             // the kernel's first A2 after a GC16 (~400 ms late). See the class comment.
+@@ -1211,10 +1366,21 @@ void EinkMotion::threadLoop() {
+         // that mode (otherwise the panel keeps the last FAST frame until the composer's own idle
+         // refresh ~0.6 s later).
+         const bool ours = ownsMode(mWritten, mWrittenSerial);
++        // FAST over a page that changed nothing of it and showed no shade (a finger on the volume
++        // slider): its frames had the page's own pass (mPagePass), so the last of them is the
++        // picture the page mode would show, and the page is on the panel as it was. No settle
++        // (an update of an unchanged picture still costs its whole waveform, and the next page
++        // would wait for it); the overlay goes away in the page mode (compositeLocked).
++        bool overlayOnly = false;
+         if (ours) {
+             settleBars();
+             writeMode(mBase);
+-            if (mConfig.settleForce) {
++            overlayOnly = mConfig.overlays && mConfig.pagePass && mMotionOverPage &&
++                    !mMotionChrome && mMotionPage <= 0.f && isPageMode(mBase) && !mBarsActive;
++            if (overlayOnly) {
++                mPageShown = true;
++                ALOGI("fast over the page: overlay only, the page stays");
++            } else if (mConfig.settleForce) {
+                 // A page mode's settle (the end of a scroll in a reader) is a page.
+                 const uint32_t settleMode = mBase != 0 ? pageWaveform(mBase) : 0xb2;
+                 armSettleForce(settleMode, now);
+@@ -1222,6 +1388,9 @@ void EinkMotion::threadLoop() {
+                 if (isPageMode(mBase)) mPageShown = true;
+             }
+         }
++        mMotionOverPage = false;
++        // The shade pulled open over the page settles in barsMode, the page under it as it was.
++        if (!mBarsActive) mPagePass = false;
+         mFast = false;
+         mStreak = 0;
+         mLastFrame = 0; // the repaint must not count as motion
+@@ -1229,7 +1398,7 @@ void EinkMotion::threadLoop() {
+         // Someone else changed the mode meanwhile: no settle of ours to show. A repaint without
+         // new buffers and without the one-shot never reaches the panel, it only cost a
+         // composition with the e-ink pass.
+-        if (!ours) continue;
++        if (!ours || overlayOnly) continue;
+         const auto repaint = mRepaint;
+         lock.unlock();
+         if (repaint) repaint();
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 580d85f..918fffa 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -59,6 +59,23 @@ namespace android {
+ // drawer froze, then jumped open). So once the GC16 has been driven, the same picture goes out
+ // once more as a DU one-shot, unless something was drawn meanwhile (that update already came
+ // after the GC16).
++//
++// Reading (a page mode): a page is redrawn by its own update only, and text on it stays in 16
++// greys until the next page. SurfaceFlinger tells the page's own damage (the app that fills the
++// panel) from what others draw over it (Config::overlays):
++// - A heads-up notification, the volume dialog or a toast over a page goes out in the page mode
++//   (HD) as it comes: no page-turn hold, no FAST, no GC16, and the page's pixels don't change. A
++//   window going away changes no buffer, so the composer would skip that picture: it goes out
++//   with an HD one-shot. The notification shade alone (a heads-up) doesn't switch to barsMode;
++//   the status bar (a reader's menu) does, and a shade pulled open by a finger.
++// - FAST over a page (a finger on the volume slider or the shade, a reader's menu in barsMode)
++//   renders the page with the page mode's pass, not FAST's grey calibration (Config::pagePass):
++//   the page's pixels stay as the panel has them, and A2 doesn't drive them. FAST that changed
++//   nothing of the page and showed no shade ends without a settle: no page GC16, the page is
++//   still on the panel.
++// - Leaving Reading (another app's mode comes, the page's 16 greys still on the panel): FAST and
++//   DU over grey text leave its ghost, so once the next screen has settled it goes out once more
++//   in Config::readingExit (a GC16, as the Refresh tile does).
+ class EinkMotion {
+ public:
+     // debug.sf.eink_motion, read once.
+@@ -68,13 +85,31 @@ public:
+     // Called once, with a thread-safe function that makes SurfaceFlinger composite again.
+     void setRepaint(std::function<void()> repaint);
+ 
+-    // Called on the main thread for every composite, before it is presented. damage: the share
+-    // of the screen that layers with a new buffer cover in this frame (0..1). barsVisible: the
+-    // status bar is on screen (an app showing a page full screen hides it). sleepScreen: the
+-    // sleep screen's layer covers the panel in this frame. visualChange: a layer change or buffer
+-    // damage occurred on the panel stack (used to track HWC's anti-flicker recommit window).
+-    void onComposite(bool imeVisible, float damage = 1.f, bool barsVisible = false,
+-                     bool sleepScreen = false, bool visualChange = true);
++    // A composite for the panel, as SurfaceFlinger sees its layers.
++    struct Frame {
++        // The input method is on screen.
++        bool imeVisible = false;
++        // The share of the screen that layers with a new buffer cover in this frame (0..1).
++        float damage = 1.f;
++        // The share of it that is the page's own: the layers of the app that fills the panel
++        // (Reading's overlays), -1 = unknown (all of damage).
++        float pageDamage = -1.f;
++        // The status bar or the notification shade is on screen (an app showing a page full
++        // screen hides the status bar; a heads-up notification shows the shade).
++        bool barsVisible = false;
++        // The status bar itself is.
++        bool statusBarVisible = false;
++        // The sleep screen's layer covers the panel in this frame.
++        bool sleepScreen = false;
++        // A layer change, buffer damage or a repaint on the panel stack (used to track HWC's
++        // anti-flicker recommit window).
++        bool visualChange = true;
++        // A layer of the panel changed other than by a repaint (a window went away).
++        bool layerChange = true;
++    };
++
++    // Called on the main thread for every composite, before it is presented.
++    void onComposite(const Frame& frame);
+ 
+     // Called on the main thread after each composite has been composed (after every
+     // onComposite): changed is the share of the panel's picture that differs from the frame
+@@ -138,6 +173,21 @@ private:
+         // changed nothing is not shown at all. A footer-sized change measures about 1.4 %, a
+         // Kindle page about 50 %.
+         float pageChange = 0.05f;
++        // Reading's overlays (see the class comment; debug.sf.eink_motion.reading_overlays,
++        // default on): what other apps draw over a page is not a page turn, not motion and, the
++        // shade alone, not the reader's menu.
++        bool overlays = true;
++        // FAST over a page renders it with the page mode's pass (Output::setEinkPagePass;
++        // debug.sf.eink_motion.reading_page_pass, default on).
++        bool pagePass = true;
++        // Leaving Reading with its page on the panel: the next screen once in this waveform when
++        // it has been still for readingExitQuiet (and the composer's anti-flicker recommit of the
++        // last FAST frame is past), unless it is still busy readingExitMax after leaving
++        // (debug.sf.eink_motion.reading_exit, default 4 = GC16 as the Refresh tile, 0 = none;
++        // .reading_exit_quiet_ms, .reading_exit_max_ms).
++        uint32_t readingExit = 4;
++        nsecs_t readingExitQuiet = 0;
++        nsecs_t readingExitMax = 0;
+ 
+         // Sleep screen (see the class comment). vendor.xrz.hibreak_sleep is set by
+         // system_server; the rest are debug.sf.eink_sleep.* for tuning without a build.
+@@ -218,8 +268,11 @@ private:
+     bool wakeIntoPage();
+     uint32_t holdShow();
+     // onComposite's work, under mMutex.
+-    void compositeLocked(bool imeVisible, float damage, bool barsVisible, bool sleepScreen,
+-                         bool visualChange);
++    void compositeLocked(const Frame& frame);
++    // Reading's page mode is on, or stands behind our FAST, barsMode or a held page turn.
++    bool readingNow();
++    // Leaving Reading: the exit one-shot (Config::readingExit), from threadLoop.
++    void readingExitLocked(std::unique_lock<std::mutex>& lock);
+     void threadLoop();
+     void sleepWatcherLoop();
+     // Wakes the thread whenever the property changes (vendor.xrz.hibreak_touch, _finger): a
+@@ -331,6 +384,17 @@ private:
+     nsecs_t mLastContent = 0;     // the last composite with a new buffer (damage > 0)
+     nsecs_t mPrimeFrom = 0;       // when a manual GC16 one-shot was written
+     nsecs_t mPrimeAt = 0;         // when its DU is due, 0 = none pending
++
++    // Reading's overlays (Config::overlays, pagePass).
++    bool mStatusBarVisible = false; // the status bar itself was on screen in the last composite
++    bool mMotionOverPage = false; // our FAST began over a page on the panel (not barsMode)
++    bool mMotionChrome = false;   // ... and the status bar or the shade was on screen during it
++    float mMotionPage = 0.f;      // ... the page's own damage during it, summed
++    bool mPagePass = false;       // FAST and barsMode render the page with its page mode's pass
++    // Leaving Reading (Config::readingExit).
++    bool mReadingOnPanel = false; // the panel shows a Reading picture (16 greys) since
++    nsecs_t mExitSince = 0;       // Reading was left then; 0 = no exit one-shot pending
++    nsecs_t mExitActive = 0;      // the last frame or touch since that delays it
+ };
+ 
+ } // namespace android
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index d7ba04a..b7369c6 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3268,10 +3268,24 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+         // against the panel's area: a wallpaper wider than the screen (parallax) made the
+         // largest layer two to four screens, and a change on the home screen looked that much
+         // smaller.
+-        bool imeVisible = false;
+-        bool barsVisible = false;
+-        bool sleepScreen = false;
++        // And for Reading: which of the damage is the page's own. The page is the picture of the
++        // app that fills the panel: the owner (uid) of the lowest visible layer with a buffer over
++        // at least 90 % of it, not the wallpaper. Damage of layers with other owners is drawn over
++        // the page (a heads-up notification, the volume dialog, a toast), not a new page. No such
++        // layer (split screen, an app that doesn't fill the panel): unknown, -1.
++        // And whether a layer of the panel changed other than by its buffer (a window went away),
++        // apart from SurfaceFlinger's own repaints (EinkMotion's included), which mark the
++        // geometry dirty too.
++        EinkMotion::Frame frame;
++        struct EinkLayerChange {
++            gui::Uid uid;
++            float area;
++        };
++        ftl::SmallVector<EinkLayerChange, 16> layerChanges;
++        std::optional<gui::Uid> pageUid;
++        size_t pageZ = std::numeric_limits<size_t>::max();
+         bool visualChange = mainThreadRefreshArgs.updatingGeometryThisFrame;
++        bool layerChange = mainThreadRefreshArgs.updatingOutputGeometryThisFrame;
+         float changed = 0.f;
+         float screen = 1.f;
+         std::optional<ui::LayerStack> panelStack;
+@@ -3291,7 +3305,10 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+             const auto& snapshot = layerFE->mSnapshot;
+             if (!snapshot) continue;
+             if (panelStack && snapshot->outputFilter.layerStack != *panelStack) continue;
+-            if (!visualChange && snapshot->changes.any(kVisualChanges)) visualChange = true;
++            if (snapshot->changes.any(kVisualChanges)) {
++                visualChange = true;
++                layerChange = true;
++            }
+             if (!snapshot->isVisible) continue;
+             FloatRect bounds = snapshot->transformedBounds;
+             const bool hasBounds = !bounds.isEmpty();
+@@ -3299,21 +3316,31 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+             // Ignore layers whose non-empty bounds are completely offscreen (e.g. animated
+             // StatusBar#/InputMethod# layers during InsetsAnimation).
+             if (hasBounds && bounds.isEmpty()) continue;
+-            if (!imeVisible && snapshot->name.find("InputMethod#") != std::string::npos) {
+-                imeVisible = true;
++            if (!frame.imeVisible && snapshot->name.find("InputMethod#") != std::string::npos) {
++                frame.imeVisible = true;
++            }
++            if (!frame.statusBarVisible &&
++                snapshot->name.find("StatusBar#") != std::string::npos) {
++                frame.statusBarVisible = true;
++                frame.barsVisible = true;
+             }
+-            if (!barsVisible && (snapshot->name.find("StatusBar#") != std::string::npos ||
+-                                 snapshot->name.find("NotificationShade#") != std::string::npos)) {
+-                barsVisible = true;
++            if (!frame.barsVisible &&
++                snapshot->name.find("NotificationShade#") != std::string::npos) {
++                frame.barsVisible = true;
+             }
+             if (bounds.isEmpty()) continue;
+             if (!panelStack || panel.isEmpty()) {
+                 screen = std::max(screen, bounds.getWidth() * bounds.getHeight());
++            } else if (snapshot->externalTexture && snapshot->globalZ < pageZ &&
++                       bounds.getWidth() * bounds.getHeight() >= 0.9f * screen &&
++                       snapshot->name.find("Wallpaper BBQ wrapper") == std::string::npos) {
++                pageZ = snapshot->globalZ;
++                pageUid = snapshot->uid;
+             }
+-            if (!sleepScreen && snapshot->alpha > 0.99f &&
++            if (!frame.sleepScreen && snapshot->alpha > 0.99f &&
+                 snapshot->name.find("EinkSleepScreen#") != std::string::npos &&
+                 bounds.getWidth() * bounds.getHeight() >= 0.95f * screen) {
+-                sleepScreen = true;
++                frame.sleepScreen = true;
+             }
+             if (!snapshot->changes.test(frontend::RequestedLayerState::Changes::Buffer)) continue;
+             const Rect damageBounds = snapshot->surfaceDamage.getBounds();
+@@ -3358,13 +3385,26 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
+                         layerChanged += area.getWidth() * area.getHeight();
+                     }
+                 }
+-                changed += std::min(layerChanged, bounds.getWidth() * bounds.getHeight());
++                layerChanged = std::min(layerChanged, bounds.getWidth() * bounds.getHeight());
++                changed += layerChanged;
++                layerChanges.emplace_back(EinkLayerChange{snapshot->uid, layerChanged});
+             } else {
+                 changed += bounds.getWidth() * bounds.getHeight();
++                layerChanges.emplace_back(
++                        EinkLayerChange{snapshot->uid, bounds.getWidth() * bounds.getHeight()});
++            }
++        }
++        if (pageUid) {
++            float pageChanged = 0.f;
++            for (const auto& c : layerChanges) {
++                if (c.uid == *pageUid) pageChanged += c.area;
+             }
++            frame.pageDamage = std::min(1.f, pageChanged / screen);
+         }
+-        EinkMotion::get().onComposite(imeVisible, std::min(1.f, changed / screen), barsVisible,
+-                                      sleepScreen, visualChange || changed > 0.f);
++        frame.damage = std::min(1.f, changed / screen);
++        frame.visualChange = visualChange || changed > 0.f;
++        frame.layerChange = layerChange;
++        EinkMotion::get().onComposite(frame);
+     }
+ 
+     // E-ink page tracking (renderengine/EinkTrack.h): this frame's token, for its result.
+-- 
+2.50.1 (Apple Git-155)
+

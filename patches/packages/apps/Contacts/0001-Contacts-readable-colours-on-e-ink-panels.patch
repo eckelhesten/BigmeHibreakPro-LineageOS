@@ -1,4 +1,4 @@
-From 6de46f4986000172b5a3c2b0d0bac43c0cc7bbd5 Mon Sep 17 00:00:00 2001
+From b4c88a4052c21812e112c6839e120558e4f21916 Mon Sep 17 00:00:00 2001
 From: hibreak <build@localhost>
 Date: Mon, 30 Nov 2026 21:54:05 +0100
 Subject: [PATCH] Contacts: readable colours on e-ink panels
@@ -32,11 +32,11 @@ Change-Id: I90cc8296cf4b78ff619f198c8a450113e05b9442
  .../contacts/drawer/DrawerAdapter.java        |  60 ++++++++++-
  .../contacts/drawer/DrawerFragment.java       |   4 +
  .../contacts/editor/EditorUiUtils.java        |   6 +-
- .../lettertiles/LetterTileDrawable.java       |  89 ++++++++++++++--
+ .../lettertiles/LetterTileDrawable.java       |  84 +++++++++++++--
  .../quickcontact/QuickContactActivity.java    |  14 ++-
  src/com/android/contacts/util/EinkUi.java     | 100 ++++++++++++++++++
  .../contacts/util/MaterialColorMapUtils.java  |  16 +++
- 8 files changed, 287 insertions(+), 16 deletions(-)
+ 8 files changed, 284 insertions(+), 14 deletions(-)
  create mode 100644 src/com/android/contacts/util/EinkUi.java
 
 diff --git a/src/com/android/contacts/activities/PeopleActivity.java b/src/com/android/contacts/activities/PeopleActivity.java
@@ -248,7 +248,7 @@ index 3dac5bb..d2ddf3f 100644
                      : materialPalette.mPrimaryColor);
          }
 diff --git a/src/com/android/contacts/lettertiles/LetterTileDrawable.java b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
-index fd299bf..a2a927f 100644
+index fd299bf..9faf2c5 100644
 --- a/src/com/android/contacts/lettertiles/LetterTileDrawable.java
 +++ b/src/com/android/contacts/lettertiles/LetterTileDrawable.java
 @@ -21,9 +21,12 @@ import android.content.res.TypedArray;
@@ -308,22 +308,14 @@ index fd299bf..a2a927f 100644
      }
  
      @Override
-@@ -112,7 +138,7 @@ public class LetterTileDrawable extends Drawable {
-      * Draw the bitmap onto the canvas at the current bounds taking into account the current scale.
-      */
-     private void drawBitmap(final Bitmap bitmap, final int width, final int height,
--            final Canvas canvas) {
-+            final Canvas canvas, final int fontColor) {
-         // The bitmap should be drawn in the middle of the canvas without changing its width to
-         // height ratio.
-         final Rect destRect = copyBounds();
-@@ -128,6 +154,19 @@ public class LetterTileDrawable extends Drawable {
+@@ -128,6 +154,20 @@ public class LetterTileDrawable extends Drawable {
          // Source rectangle remains the entire bounds of the source bitmap.
          sRect.set(0, 0, width, height);
  
 +        if (EinkUi.ENABLED) {
 +            // E-ink: the white figure at 54% is a grey dither; draw at the drawable's own alpha
 +            // in the letter's colour using a cached filter and per-instance paint.
++            final int fontColor = einkFontColor();
 +            if (mEinkFilter == null || mEinkFilterColor != fontColor) {
 +                mEinkFilter = new PorterDuffColorFilter(fontColor, PorterDuff.Mode.SRC_IN);
 +                mEinkFilterColor = fontColor;
@@ -337,9 +329,18 @@ index fd299bf..a2a927f 100644
          sPaint.setTextAlign(Align.CENTER);
          sPaint.setAntiAlias(true);
          sPaint.setAlpha(ALPHA);
-@@ -136,17 +175,44 @@ public class LetterTileDrawable extends Drawable {
+@@ -135,18 +175,43 @@ public class LetterTileDrawable extends Drawable {
+         canvas.drawBitmap(bitmap, sRect, destRect, sPaint);
      }
  
++    private int einkTileColor() {
++        return mIsCircle ? EinkUi.ink(mResources) : Color.BLACK;
++    }
++
++    private int einkFontColor() {
++        return mIsCircle ? EinkUi.paper(mResources) : Color.WHITE;
++    }
++
      private void drawLetterTile(final Canvas canvas) {
 +        // E-ink: the tile colours (system accent shades 300-600, a light grey) become paper on
 +        // the panel and the letter is white, so half the contacts had a blank avatar. Every tile
@@ -348,20 +349,10 @@ index fd299bf..a2a927f 100644
 +        final boolean eink = EinkUi.ENABLED;
 +        final Paint drawPaint = eink ? mEinkPaint : sPaint;
 +        final int alpha = mPaint.getAlpha();
-+        final int tileColor;
-+        final int fontColor;
-+        if (eink) {
-+            final int einkPaper = mIsCircle ? EinkUi.paper(mResources) : Color.WHITE;
-+            tileColor = einkPaper == Color.WHITE ? Color.BLACK : Color.WHITE;
-+            fontColor = einkPaper;
-+        } else {
-+            tileColor = mColor;
-+            fontColor = sTileFontColor;
-+        }
          // Draw background color.
 -        sPaint.setColor(mColor);
 +        drawPaint.setStyle(Paint.Style.FILL);
-+        drawPaint.setColor(tileColor);
++        drawPaint.setColor(eink ? einkTileColor() : mColor);
  
 -        sPaint.setAlpha(mPaint.getAlpha());
 +        drawPaint.setAlpha(alpha);
@@ -374,7 +365,7 @@ index fd299bf..a2a927f 100644
 +            if (eink) {
 +                drawPaint.setStyle(Paint.Style.STROKE);
 +                drawPaint.setStrokeWidth(mEinkRingWidth);
-+                drawPaint.setColor(fontColor);
++                drawPaint.setColor(einkFontColor());
 +                drawPaint.setAlpha(alpha);
 +                canvas.drawCircle(bounds.centerX(), bounds.centerY(),
 +                        (minDimension - mEinkRingWidth) / 2, drawPaint);
@@ -386,7 +377,7 @@ index fd299bf..a2a927f 100644
          }
  
          // Draw letter/digit only if the first character is an english letter or there's a override
-@@ -156,21 +222,22 @@ public class LetterTileDrawable extends Drawable {
+@@ -156,16 +221,17 @@ public class LetterTileDrawable extends Drawable {
              sFirstChar[0] = mLetter;
  
              // Scale text by canvas bounds and user selected scaling factor
@@ -397,7 +388,7 @@ index fd299bf..a2a927f 100644
 +            drawPaint.setTextSize(mScale * sLetterToTileRatio * minDimension);
 +            drawPaint.getTextBounds(sFirstChar, 0, 1, sRect);
 +            drawPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-+            drawPaint.setColor(fontColor);
++            drawPaint.setColor(eink ? einkFontColor() : sTileFontColor);
 +            drawPaint.setAlpha(alpha);
  
              // Draw the letter in the canvas, vertically shifted up or down by the user-defined
@@ -409,12 +400,6 @@ index fd299bf..a2a927f 100644
          } else {
              // Draw the default image if there is no letter/digit to be drawn
              final Bitmap bitmap = getBitmapForContactType(mContactType);
-             drawBitmap(bitmap, bitmap.getWidth(), bitmap.getHeight(),
--                    canvas);
-+                    canvas, fontColor);
-         }
-     }
- 
 diff --git a/src/com/android/contacts/quickcontact/QuickContactActivity.java b/src/com/android/contacts/quickcontact/QuickContactActivity.java
 index eeaf115..f74c421 100644
 --- a/src/com/android/contacts/quickcontact/QuickContactActivity.java

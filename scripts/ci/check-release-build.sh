@@ -24,10 +24,11 @@ for k in "$KEYS"/*.avbpubkey; do
 done
 [ "${#OURS[@]}" -gt 0 ] || { echo "NO RELEASE AVB PUBKEYS IN $KEYS"; exit 1; }
 
-verify_apex() {
-  local f=$1 d=$2 res=$3 n payload embedded
-  n=$(basename "$f")
-  mkdir -p "$d"
+apex_count=0
+for f in "$P"/system/apex/*.apex "$P"/system/apex/*.capex "$P"/system_ext/apex/*.apex "$P"/system_ext/apex/*.capex "$P"/product/apex/*.apex "$P"/product/apex/*.capex; do
+  [ -f "$f" ] || continue
+  apex_count=$((apex_count + 1))
+  n=$(basename "$f"); d=$tmp/$n; mkdir -p "$d"
   case $f in
     *.capex)
       unzip -qo "$f" original_apex -d "$d" 2>/dev/null && unzip -qo "$d/original_apex" apex_payload.img apex_pubkey -d "$d" 2>/dev/null || true ;;
@@ -36,63 +37,21 @@ verify_apex() {
   esac
   case $n in
     com.android.apex.cts.shim*)
-      [ -f "$d/apex_payload.img" ] || return 0 ;;
+      [ -f "$d/apex_payload.img" ] || continue ;;
   esac
   if [ ! -s "$d/apex_payload.img" ] || [ ! -s "$d/apex_pubkey" ]; then
-    printf 'FAIL:APEX MISSING PAYLOAD/PUBKEY: %s\n' "$n" > "$res"
-    return 0
+    echo "APEX MISSING PAYLOAD/PUBKEY: $n"; bad=1; continue
   fi
   payload=$(python3 "$AV" info_image --image "$d/apex_payload.img" 2>/dev/null | sed -n 's/^Public key (sha1): *//p')
   embedded=$(sha1sum < "$d/apex_pubkey" | cut -d' ' -f1)
   if [ -z "$payload" ] || [ -z "$embedded" ] || [ "$payload" != "$embedded" ]; then
-    printf 'FAIL:APEX KEY MISMATCH: %s\n' "$n" > "$res"
+    echo "APEX KEY MISMATCH: $n"; bad=1
   elif [ -z "${OURS[$embedded]:-}" ]; then
     case $n in
-      com.android.apex.cts.shim*) printf 'NOTE:apex not on our keys (expected shim): %s\n' "$n" > "$res" ;;
-      *) printf 'FAIL:APEX NOT ON OUR KEYS: %s\n' "$n" > "$res" ;;
+      com.android.apex.cts.shim*) echo "apex not on our keys (expected shim): $n" ;;
+      *) echo "APEX NOT ON OUR KEYS: $n"; bad=1 ;;
     esac
   fi
-}
-
-apex_files=()
-for f in "$P"/system/apex/*.apex "$P"/system/apex/*.capex "$P"/system_ext/apex/*.apex "$P"/system_ext/apex/*.capex "$P"/product/apex/*.apex "$P"/product/apex/*.capex; do
-  [ -f "$f" ] && apex_files+=("$f")
-done
-sorted_apexes=()
-if [ "${#apex_files[@]}" -gt 0 ]; then
-  while IFS= read -r -d '' f; do
-    sorted_apexes+=("$f")
-  done < <(printf '%s\0' "${apex_files[@]}" | LC_ALL=C sort -z)
-fi
-
-mkdir -p "$tmp/apex"
-jobs=$(nproc 2>/dev/null || echo 4)
-[ "$jobs" -ge 1 ] 2>/dev/null || jobs=4
-apex_count=0
-pids=()
-for f in "${sorted_apexes[@]}"; do
-  i=$apex_count
-  apex_count=$((apex_count + 1))
-  verify_apex "$f" "$tmp/apex/work-$i" "$tmp/apex/$i.res" &
-  pids+=("$!")
-  if [ "${#pids[@]}" -ge "$jobs" ]; then
-    for pid in "${pids[@]}"; do wait "$pid" || true; done
-    pids=()
-  fi
-done
-if [ "${#pids[@]}" -gt 0 ]; then
-  for pid in "${pids[@]}"; do wait "$pid" || true; done
-fi
-
-for (( i=0; i<apex_count; i++ )); do
-  res="$tmp/apex/$i.res"
-  [ -f "$res" ] || continue
-  while IFS= read -r line; do
-    case "$line" in
-      FAIL:*) echo "${line#FAIL:}"; bad=1 ;;
-      NOTE:*) echo "${line#NOTE:}" ;;
-    esac
-  done < "$res"
 done
 [ "$apex_count" -gt 0 ] || { echo "NO APEXES FOUND IN $P"; bad=1; }
 
@@ -104,15 +63,14 @@ done
 # then the results in order.
 verify_pkg() { # pkg result-file: line 1 the note (or empty), then the signers' SHA-256 digests
   local pkg=$1 res=$2 out note=""
-  local -a jcmd=("$J" -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xmx192m -jar "$A")
-  if out=$("${jcmd[@]}" verify --print-certs "$pkg" 2>/dev/null); then
+  if out=$("$J" -jar "$A" verify --print-certs "$pkg" 2>/dev/null); then
     :
   elif [ "$(basename "$pkg")" = PrebuiltExchange3Google.apk ] \
-      && out=$("${jcmd[@]}" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
+      && out=$("$J" -jar "$A" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
     # Upstream MindTheGapps ships this API 23 APK with its v2 block stripped; its v1 Google signature is intact.
     note="apk with stripped v2 signature (expected MindTheGapps upstream): $(basename "$pkg")"
   elif [[ $pkg == */product/priv-app/GmsCore/GmsCore.apk ]] \
-      && out=$("${jcmd[@]}" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
+      && out=$("$J" -jar "$A" verify --max-sdk-version 23 --print-certs "$pkg" 2>/dev/null); then
     # microG's GmsCore: the build stored its JNI libraries uncompressed (fetch-microg.sh), which
     # drops the v2 block; v1 must verify in full, and Android takes v1 below targetSdk 30.
     note="apk with v1 signature only (microG GmsCore, JNI libraries uncompressed): $(basename "$pkg")"

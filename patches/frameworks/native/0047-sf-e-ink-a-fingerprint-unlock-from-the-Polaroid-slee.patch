@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Mon, 21 Dec 2026 14:06:56 +0100
+Subject: [PATCH] sf: e-ink: a fingerprint unlock from the Polaroid sleep
+ screen clears the photo
+
+Waking from the Polaroid sleep screen ends in a GC16 (native 0043): DU
+can't clear the photo's greys. With a finger on the sensor, system_server
+writes the unlock and then the finger's result; the finger watcher lets
+the wake hold go at the result with that GC16 armed, and the keyguard's
+next frame starts the unlock hold. The composer skips that frame
+(disable_commit) before it reads the one-shot, and the unlock let go with
+its own DU: the photo's ghost stayed on the home screen.
+
+Keep the photo on the panel while the wake's GC16 is not taken, so the
+unlock ends with it. Found in the simulator (scripts/sim, scenario
+polaroid); other paths are unchanged there.
+---
+ .../surfaceflinger/DisplayHardware/EinkMotion.cpp   | 13 +++++++++++++
+ .../surfaceflinger/DisplayHardware/EinkMotion.h     |  1 +
+ 2 files changed, 14 insertions(+)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 0c3958a..c685254 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -572,6 +572,14 @@ void EinkMotion::beginUnlockHold(nsecs_t now) {
+         mFast = false;
+     }
+     const bool extended = mFrozen;
++    // A wake from the Polaroid sleep screen was let go with the GC16 that clears the photo, and
++    // the composer hasn't taken it: the frame that starts this hold is skipped (disable_commit)
++    // before the composer reads the one-shot. A fingerprint unlock gets here every time:
++    // system_server writes the unlock just before the finger's result, the finger watcher lets
++    // the wake hold go at the result, and the keyguard's next frame starts this hold. The photo
++    // is still on the panel, so this hold ends with that GC16 instead of the DU.
++    if (mHoldShotPhoto && holdShotPending()) mPhotoOnPanel = true;
++    mHoldShotPhoto = false;
+     mPrimeAt = 0; // the hold ends with its own one-shot
+     mStreak = 0;
+     mLastMotionFrame = 0;
+@@ -1278,6 +1286,10 @@ void EinkMotion::threadLoop() {
+                     mPrimeAt = now + mConfig.prime;
+                 }
+             }
++            // Let go with the GC16 that clears the Polaroid photo (beginUnlockHold: the photo
++            // stays on the panel until the composer has taken it).
++            const bool photoShot = !mFreezeForSleep && mPhotoOnPanel &&
++                    mConfig.wakeModePhoto != 0 && mArmedShow == mConfig.wakeModePhoto;
+             // The wake or unlock picture went out (a GC16 over the photo, or the page's
+             // settle): later unlocks show over a clean panel. Asleep: whether it is the photo.
+             mPhotoOnPanel = mFreezeForSleep && mConfig.sleepPhoto;
+@@ -1286,6 +1298,7 @@ void EinkMotion::threadLoop() {
+             mHoldShot = !mFreezeForSleep &&
+                     readUint(hotInfo(kHotForce, kForceModeProperty), 0) != 0xffffffffu;
+             mHoldShotSerial = forceSerial();
++            mHoldShotPhoto = photoShot && mHoldShot;
+             mFrozen = false;
+             mFreezeForSleep = false;
+             mFreezeForUnlock = false;
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 918fffa..2db75a6 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -379,6 +379,7 @@ private:
+     uint32_t mBarsBaseSerial = 0; // global_refresh_mode's serial when barsMode began to wait
+     bool mHoldShot = false;       // a wake or unlock hold was let go with a one-shot ...
+     uint32_t mHoldShotSerial = 0; // ... and the property's serial then (the composer's -1 moves it)
++    bool mHoldShotPhoto = false;  // ... and it was the GC16 that clears the Polaroid photo
+     bool mTurnToBars = false;     // the status bar came up during a held page turn
+ 
+     nsecs_t mLastContent = 0;     // the last composite with a new buffer (damage > 0)
+-- 
+2.50.1 (Apple Git-155)
+

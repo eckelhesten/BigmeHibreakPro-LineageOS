@@ -221,11 +221,6 @@ for f in vanilla microg gapps; do
     echo "  post-build: $(sed -n 's/^post-build=//p' <<<"$meta")"
   fi
   du -h "$d"/{system,system_ext,product}.img 2>/dev/null | sed 's/^/  size: /'
-  for p in system system_ext product; do
-    if ! mountpoint -q "$m/$p" || umount "$m/$p"; then
-      rm -f "$m/$p.raw"
-    fi
-  done
 done
 [ "${#flavors[@]}" -gt 0 ] || err "no flavour directories (vanilla/microg/gapps) found in $DIST"
 

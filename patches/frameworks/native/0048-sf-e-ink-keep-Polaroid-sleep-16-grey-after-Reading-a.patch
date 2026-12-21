@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Mon, 21 Dec 2026 16:13:46 +0100
+Subject: [PATCH] sf: e-ink: keep Polaroid sleep 16-grey after Reading and fix
+ audit bugs
+
+Fixes 1-bit stippled Polaroid standby screen after exiting a Reading app
+to Home and locking, plus regressions found auditing 1.4.1 test 1
+(native 0044-0047):
+
+1. readingExit / non-FAST 120 ms HWC window collision: track
+   mLastWindowFrame via noteWindowMode(), clear any unconsumed
+   force_global_refresh_mode >= 0 in beginSleepTransition(true), and
+   extend mScreenSafeAt by windowQuiet (debug.sf.eink_sleep.window_quiet_ms,
+   default 200 ms) so the Polaroid sleep screen cannot replace a queued
+   GC16 frame in HWC's time window (which overwrote it with mode=4,
+   dither=3).
+2. Late EinkPolicy 0xb3 write during sleep hold: call applySleepMode()
+   while mFrozen && mFreezeForSleep (compositeLocked,
+   releaseWithSleepScreen, threadLoop before arm/release) so a delayed
+   Reading -> Home switch writing Default 0xb3 cannot leave 0xb3 behind
+   the sleep one-shot (0xb1), which made HWC force dither=3 (1-bit
+   Atkinson) onto Polaroid and restored Reading on wake.
+3. Inline releaseWithSleepScreen triggering HWC delayed GC16: wait at
+   least screenQuiet after the first sleep-screen frame so
+   disable_commit=1 absorbs it and updates HWC's visible-layer list,
+   preventing trigger clean delay (400 ms GC16 onto Polaroid).
+4. Reading FAST one-shots forcing dither=3 in HWC: add einkPropInt<T>,
+   write "0" in armSettleForce() when (mode >> 29) != 0 and readMode()
+   already equals mode so HWC commits with global's top-3-bit dither
+   type (5), pass mWritten (not mConfig.fastMode) on toFast, and track
+   sForceArmed in Output.cpp.
+5. Unlock into full-screen reader left mArmedShow stale: update
+   mArmedShow = show in both branches so noteAntiFlickerMode, primeAt
+   and photoShot match what was armed.
+6. primeDue() missed mBarsActive: do not fire a DU prime over a reader
+   menu (0xa00000b3).
+7. Output.cpp sKernel1Bit for case 0xb1..0xb4: reflect HWC forcing
+   dither=3 on a non-zero one-shot over global 0xb2/0xb3.
+8. Update beginSleepTransition comment for Polaroid waking in GC16.
+---
+ .../impl/EinkPropertyWatch.h                  |  8 ++
+ .../CompositionEngine/src/Output.cpp          | 12 ++-
+ .../DisplayHardware/EinkMotion.cpp            | 85 +++++++++++++++----
+ .../DisplayHardware/EinkMotion.h              |  6 ++
+ 4 files changed, 91 insertions(+), 20 deletions(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
+index 5a7ccd2..b35a267 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/EinkPropertyWatch.h
+@@ -146,4 +146,12 @@ T einkPropUint(const prop_info* pi, T defaultValue) {
+     return defaultValue;
+ }
+ 
++template <typename T>
++T einkPropInt(const prop_info* pi, T defaultValue) {
++    const std::string value = einkPropValue(pi);
++    T result;
++    if (!value.empty() && base::ParseInt(value, &result)) return result;
++    return defaultValue;
++}
++
+ } // namespace android::compositionengine::impl
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 97c680a..2c42e18 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -1710,6 +1710,7 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     // The global mode's top three bits: the dither type the composer hands the kernel with it.
+     static uint32_t sModeDither = 0u;
+     static uint32_t sForceMode = 0u;
++    static bool sForceArmed = false;
+     static bool sCommitDisabled = false;
+     static bool sInvert = false;
+     // Whether the kernel would turn the next GC16 (0xb0/0x04) into 1-bit Atkinson
+@@ -1736,8 +1737,10 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+                 compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kMode), 0u);
+         sMode = rawMode & 0xff;
+         sModeDither = rawMode >> 29;
+-        sForceMode =
+-                compositionengine::impl::einkPropUint<uint32_t>(sWatch.info(kForce), 0u) & 0xff;
++        const int32_t rawForce =
++                compositionengine::impl::einkPropInt<int32_t>(sWatch.info(kForce), -1);
++        sForceArmed = rawForce >= 0;
++        sForceMode = rawForce > 0 ? (static_cast<uint32_t>(rawForce) & 0xffu) : 0u;
+         sCommitDisabled = compositionengine::impl::einkPropBool(sWatch.info(kCommit), false);
+         sInvert = compositionengine::impl::einkPropBool(sWatch.info(kInvert), false);
+     }
+@@ -1827,11 +1830,12 @@ EinkFrame getEinkSettings(bool trackKernelDither) {
+     // section 7). A settle, a page or a hold's release arms it; the bufferless repaints after an
+     // app's mode or band change don't, and used to count as an update in the new mode.
+     const bool commits = !sCommitDisabled &&
+-            (sForceMode != 0 || sEinkNewContent.load(std::memory_order_relaxed));
++            (sForceArmed || sEinkNewContent.load(std::memory_order_relaxed));
+     if (trackKernelDither && commits) {
+         switch (effectiveMode) {
+             case 0xb1: case 0x21: case 0x20: case 0x84: case 0x40: case 0xb4: // HD, GL16 (Y4/none)
+-                sKernel1Bit = false;
++                // Over global NORMAL/FAST (0xb2/0xb3), a non-zero one-shot gets dither=3 from HWC.
++                sKernel1Bit = sForceMode != 0 && (mode == 0xb2u || mode == 0xb3u);
+                 break;
+             case 0xb3: case 0x11: {
+                 // Whole-panel A2 records the type the composer hands it, 3 for 0 (the kernel's
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index c685254..33a0f06 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -32,6 +32,7 @@ namespace android {
+ namespace {
+ 
+ using compositionengine::impl::einkPropBool;
++using compositionengine::impl::einkPropInt;
+ using compositionengine::impl::einkPropUint;
+ 
+ constexpr char kModeProperty[] = "vendor.xrz.global_refresh_mode";
+@@ -228,6 +229,8 @@ void EinkMotion::reloadTunables() {
+     // mode=b1 (GLR16) mid-GC16, producing transient vertical dither columns on the sleep screen.
+     c.antiFlickerQuiet =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.antiflicker_quiet_ms", 850));
++    c.windowQuiet =
++            ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_sleep.window_quiet_ms", 200));
+     c.prime = ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.prime_ms", 700));
+     mConfig = c;
+ }
+@@ -299,9 +302,14 @@ void EinkMotion::releasePanel(std::unique_lock<std::mutex>& lock, bool repaint)
+ 
+ void EinkMotion::armSettleForce(uint32_t mode, nsecs_t now) {
+     mPrimeAt = 0; // this one-shot is an update after a GC16 one-shot
+-    base::SetProperty(kForceModeProperty, oneShot(mode));
++    // A non-zero one-shot over global NORMAL/FAST forces dither=3 in HWC, and property_get_int32
++    // rejects values >= 2^31 (dither types 4..7). Writing "0" forces a commit in the current
++    // global mode while keeping its top-3-bit dither type (e.g. Reading FAST 0xa00000b3, type 5).
++    const bool useCurrentMode = (mode >> 29) != 0 && readMode() == mode;
++    base::SetProperty(kForceModeProperty, useCurrentMode ? "0" : oneShot(mode));
+     mSettleSerial = forceSerial();
+     mSettleArmed = now;
++    noteWindowMode(mode, now);
+ }
+ 
+ bool EinkMotion::isFast(uint32_t mode) const {
+@@ -482,6 +490,11 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     }
+     mPrimeAt = 0; // the hold ends with its own one-shot
+     base::SetProperty(kDisableCommitProperty, "1");
++    if (asleep && einkPropInt<int32_t>(hotInfo(kHotForce, kForceModeProperty), -1) >= 0) {
++        // Drop any unconsumed pre-sleep one-shot (e.g. readingExit's GC16 armed just before
++        // Power was pressed) so it cannot race with armDelay or HWC's time window.
++        base::SetProperty(kForceModeProperty, "-1");
++    }
+     mForceArmed = false;
+     // A settle one-shot of ours from up to 500 ms ago must not be cleared over this hold's own.
+     mSettleArmed = 0;
+@@ -496,7 +509,8 @@ void EinkMotion::beginSleepTransition(bool asleep, nsecs_t now, uint32_t base) {
+     mRepaintPending = false;
+     if (asleep) {
+         mPageShown = false;
+-        // The sleep screen goes out in a GC16 of its own: no Reading picture to clean after it.
++        // Clock sleeps in GC16 and Polaroid wakes in GC16: no Reading exit clean needed after
++        // sleep (and firing readingExit on wake would add a second flash).
+         mReadingOnPanel = false;
+         mExitSince = 0;
+     }
+@@ -510,7 +524,15 @@ void EinkMotion::noteAntiFlickerMode(uint32_t mode, nsecs_t now) {
+     }
+ }
+ 
++void EinkMotion::noteWindowMode(uint32_t mode, nsecs_t now) {
++    const uint32_t low = mode & 0xffffu;
++    if (low != 0u && low != 0xb2u && low != 0xb3u && low != 0xb7u) {
++        mLastWindowFrame = now;
++    }
++}
++
+ void EinkMotion::releaseWithSleepScreen(nsecs_t now) {
++    applySleepMode();
+     // In this frame (mFreezeForSleep is true): it is presented right after onComposite returns,
+     // with commits allowed and the GC16 one-shot armed before disable_commit returns to 0.
+     if (!mForceArmed) {
+@@ -657,15 +679,18 @@ void EinkMotion::forceWatcherLoop() {
+         if (value == 0xffffffffu || (value & 0xffffu) != 4u) continue;
+         std::lock_guard lock(mMutex);
+         reloadConfigIfChanged();
++        const nsecs_t now = systemTime();
+         // Someone else's GC16 (a manual refresh) cleans what Reading left on the panel; our own
+         // exit one-shot cleared these already.
+-        if (!mFrozen && !mAsleep && !readingNow()) {
+-            mReadingOnPanel = false;
+-            mExitSince = 0;
++        if (!mFrozen && !mAsleep) {
++            noteWindowMode(value, now);
++            if (!readingNow()) {
++                mReadingOnPanel = false;
++                mExitSince = 0;
++            }
+         }
+         // Our own GC16s (the sleep screen) are written during holds, which end in a one-shot.
+         if (mConfig.prime <= 0 || mFrozen || mAsleep || mConfig.asleep) continue;
+-        const nsecs_t now = systemTime();
+         mPrimeFrom = now;
+         mPrimeAt = now + mConfig.prime;
+         mCondition.notify_one();
+@@ -682,7 +707,7 @@ bool EinkMotion::primeDue() {
+     if (touchDownNow()) return false;
+     // A page mode (Reading) shows 16 greys, which a DU would put through its two-level waveform;
+     // its pages and menus come with one-shots of their own.
+-    if (isPageMode(readMode())) return false;
++    if (isPageMode(readMode()) || mBarsActive) return false;
+     // The composer took the GC16 (it reset the property to -1), and nobody armed another one-shot.
+     return readUint(hotInfo(kHotForce, kForceModeProperty), 0) == 0xffffffffu;
+ }
+@@ -766,7 +791,6 @@ void EinkMotion::compositeLocked(const Frame& frame) {
+     const bool barsVisible = frame.barsVisible;
+     reloadConfigIfChanged();
+     const nsecs_t now = systemTime();
+-    const nsecs_t prevComposite = mLastComposite;
+     mLastComposite = now;
+     if (damage > 0.f) mLastContent = now;
+     mBarsVisible = barsVisible;
+@@ -851,6 +875,11 @@ void EinkMotion::compositeLocked(const Frame& frame) {
+     // a one-shot is armed): for the render pass's mirror of the kernel's dither type.
+     compositionengine::impl::Output::setEinkNewContent(damage > 0.f);
+     if (mFrozen) {
++        // Keep the sleep mode set while holding for sleep: HiBreakParts' EinkPolicy can finish an
++        // in-flight app switch (e.g. Reading -> Home writing Default 0xb3) during the sleep hold.
++        // Leaving 0xb3 behind the sleep one-shot (0xb1) makes HWC force dither=3 (1-bit Atkinson)
++        // onto the Polaroid photo and would also restore the old reader mode on wake.
++        if (mFreezeForSleep) applySleepMode();
+         // Going to sleep: let the panel go on the first frame showing the sleep screen, once the
+         // frame before it and any pending pre-sleep anti-flicker recommit are old enough. Wake and
+         // unlock holds keep their existing timer/SFPS rules.
+@@ -860,11 +889,19 @@ void EinkMotion::compositeLocked(const Frame& frame) {
+                 mScreenSafeAt = 0;
+             } else if (mScreenReadyAt == 0) {
+                 mScreenReadyAt = now;
+-                mScreenSafeAt = prevComposite != 0 ? prevComposite + mConfig.screenQuiet : now;
++                // Wait at least screenQuiet after this first sleep-screen frame so disable_commit=1
++                // absorbs it first: HWC updates its visible-layer list on the skipped frame, so the
++                // thread's release repaint has isVisibleLayerChanged=false and never triggers HWC's
++                // 400 ms delayed GC16 (trigger clean delay) onto the Polaroid photo.
++                mScreenSafeAt = now + mConfig.screenQuiet;
+                 if (mConfig.antiFlickerQuiet > 0 && mLastAntiFlickerFrame != 0) {
+                     mScreenSafeAt = std::max(mScreenSafeAt,
+                                              mLastAntiFlickerFrame + mConfig.antiFlickerQuiet);
+                 }
++                if (mConfig.windowQuiet > 0 && mLastWindowFrame != 0) {
++                    mScreenSafeAt = std::max(mScreenSafeAt,
++                                             mLastWindowFrame + mConfig.windowQuiet);
++                }
+                 if (now >= mScreenSafeAt) {
+                     releaseWithSleepScreen(now);
+                     return;
+@@ -998,8 +1035,17 @@ void EinkMotion::compositeLocked(const Frame& frame) {
+         readUint(hotInfo(kHotForce, kForceModeProperty), 0) == 0xffffffffu) {
+         armSettleForce(current, now);
+     }
+-    if (frame.visualChange || damage > 0.f) {
+-        noteAntiFlickerMode(mFast ? mWritten : mBarsUnwritten ? mBarsBase : current, now);
++    const uint32_t effMode = mFast ? mWritten : mBarsUnwritten ? mBarsBase : current;
++    const int32_t pendingForce =
++            einkPropInt<int32_t>(hotInfo(kHotForce, kForceModeProperty), -1);
++    if (pendingForce >= 0) {
++        const uint32_t forcedMode =
++                pendingForce != 0 ? static_cast<uint32_t>(pendingForce) : effMode;
++        noteAntiFlickerMode(forcedMode, now);
++        noteWindowMode(forcedMode, now);
++    } else if (frame.visualChange || damage > 0.f) {
++        noteAntiFlickerMode(effMode, now);
++        noteWindowMode(effMode, now);
+     }
+     // The thread ends the fast mode once the frames stop.
+     if (mFast) mCondition.notify_one();
+@@ -1138,8 +1184,8 @@ void EinkMotion::threadLoop() {
+                 enterFast(mTurnBase, now);
+                 mMotionOverPage = false;
+                 mPagePass = false;
+-                armSettleForce(mConfig.fastMode, now);
+-                noteAntiFlickerMode(mConfig.fastMode, now);
++                armSettleForce(mWritten, now);
++                noteAntiFlickerMode(mWritten, now);
+             }
+             // pageWaveform: GC16 for a page mode, the mode itself otherwise (0 = the composer's
+             // current mode). Measured on the composed pixels (onComposed), in a page mode: the
+@@ -1235,6 +1281,7 @@ void EinkMotion::threadLoop() {
+                 mCondition.wait_for(lock, std::chrono::nanoseconds(due - now));
+                 continue;
+             }
++            if (mFreezeForSleep) applySleepMode();
+             if (!mForceArmed) {
+                 const uint32_t show = holdShow();
+                 if (show != 0) base::SetProperty(kForceModeProperty, oneShot(show));
+@@ -1258,13 +1305,17 @@ void EinkMotion::threadLoop() {
+                     // bar, so barsMode stood in for the page mode): put the page mode back and show
+                     // the page in its page waveform now.
+                     writeMode(pageBase);
+-                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(pageBase)));
++                    const uint32_t show = pageWaveform(pageBase);
++                    base::SetProperty(kForceModeProperty, oneShot(show));
++                    mArmedShow = show;
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 } else if (const uint32_t cur = readMode(); isPageMode(cur)) {
+                     // Direct SFPS unlock from sleep into a full-screen reader: onComposite returned
+                     // early while frozen so startBars() never ran; release in the page waveform.
+-                    base::SetProperty(kForceModeProperty, oneShot(pageWaveform(cur)));
++                    const uint32_t show = pageWaveform(cur);
++                    base::SetProperty(kForceModeProperty, oneShot(show));
++                    mArmedShow = show;
+                     mTurnReleased = now;
+                     mPageShown = true;
+                 }
+@@ -1277,7 +1328,9 @@ void EinkMotion::threadLoop() {
+                   mFingerHeld ? " (waited for the fingerprint sensor)" : "",
+                   intoPage ? ", into the page" : "");
+             if (!mFreezeForSleep) {
+-                noteAntiFlickerMode(mArmedShow != 0 ? mArmedShow : readMode(), now);
++                const uint32_t releasedMode = mArmedShow != 0 ? mArmedShow : readMode();
++                noteAntiFlickerMode(releasedMode, now);
++                noteWindowMode(releasedMode, now);
+                 // A wake or unlock shown in GC16 (after the Polaroid sleep screen): the same DU
+                 // as after a manual GC16, or the next swipe would be the kernel's first A2 after
+                 // a GC16 and start ~390 ms late (measured, scripts/dev/wake-lag.sh).
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index 2db75a6..e7f35d7 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -233,6 +233,10 @@ private:
+         bool screenRelease = true;
+         nsecs_t screenQuiet = 0;
+         nsecs_t antiFlickerQuiet = 0;
++        // HWC holds every non-FAST commit (mode not 0/0xb2/0xb3/0xb7, e.g. readingExit's GC16)
++        // in a 120 ms time window; releasing the Polaroid sleep screen inside it overwrites the
++        // photo with that queued commit's mode and dither (.window_quiet_ms = 200).
++        nsecs_t windowQuiet = 0;
+ 
+         // After a GC16 one-shot written outside a hold (a manual refresh), the unchanged picture
+         // goes out once in DU this long after the one-shot was written
+@@ -289,6 +293,7 @@ private:
+     void beginSleepTransition(bool asleep, nsecs_t now, uint32_t base = 0);
+     void releaseWithSleepScreen(nsecs_t now);
+     void noteAntiFlickerMode(uint32_t mode, nsecs_t now);
++    void noteWindowMode(uint32_t mode, nsecs_t now);
+     void beginUnlockHold(nsecs_t now);
+     // A finger is being read by the side sensor (an acquire within finger_window_ms): when that
+     // window ends, 0 = no finger.
+@@ -352,6 +357,7 @@ private:
+     bool mFingerHeld = false;     // the wake hold waited for the fingerprint sensor
+     nsecs_t mLastComposite = 0;   // the last composite of any kind (mLastFrame skips some)
+     nsecs_t mLastAntiFlickerFrame = 0; // last non-sleep 0/0xb2/0xb3 frame that arms HWC's recommit
++    nsecs_t mLastWindowFrame = 0;      // last non-sleep non-FAST commit that enters HWC's 120 ms window
+     nsecs_t mScreenReadyAt = 0;   // first sleep-screen frame during a sleep hold, 0 = not yet
+     nsecs_t mScreenSafeAt = 0;    // earliest safe release time (quiet + anti-flicker guards)
+     bool mRepaintPending = false; // threadLoop triggers one repaint after an immediate sleep release
+-- 
+2.50.1 (Apple Git-155)
+

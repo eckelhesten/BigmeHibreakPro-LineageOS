@@ -37,12 +37,11 @@ import java.io.IOException;
  * high-contrast text off again where it was switched on.
  * Version 7 (2026-11-17): curated out-of-the-box defaults, so a fresh
  * install starts the same way: animations on (the e-ink composer's fast mode handles motion; off
- * felt broken), text size 130 % (via SettingsProviderHiBreakPro's def_device_font_scale), auto
- * brightness for the front light, no lift to wake, no QR scanner shortcut on the lock screen,
- * fingerprint unlock with the screen off (the sensor is in the power key). Front light warmth 70
- * and the sleep screen's next event are defaults in Keys / the settings XML. Not taken over:
- * anything personal (wallpaper and its colour theme, language, sounds and volumes, accounts, the
- * weather city).
+ * felt broken), text size 115 %, contrast level 1.0, auto brightness for the front light, no
+ * lift to wake, no QR scanner shortcut on the lock screen, fingerprint unlock with the screen
+ * off (the sensor is in the power key). Front light warmth 70 and the sleep screen's next event
+ * are defaults in Keys / the settings XML. Not taken over: anything personal (wallpaper and its
+ * colour theme, language, sounds and volumes, accounts, the weather city).
  * Version 8 (2026-11-20): the Clock app, which is always dark (heavy, blotchy ghosting on black,
  * camera-checked), gets the per-app "colours inverted" mode unless it already has a mode.
  * Version 9 (2026-11-21): bold text off again. The system font (IBM Plex Sans then, Roboto, Noto Sans

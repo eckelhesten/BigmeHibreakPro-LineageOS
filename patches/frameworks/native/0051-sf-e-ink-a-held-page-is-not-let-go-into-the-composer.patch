@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: hibreak <hibreak@localhost>
+Date: Mon, 21 Dec 2026 19:56:56 +0100
+Subject: [PATCH] sf: e-ink: a held page is not let go into the composer's
+ recommit
+
+A page's GC16 waits 120 ms in the vendor composer's time window, which
+then commits the newest frame. The composer's anti-flicker recommit of
+the last FAST or DU commit (its timer fires 600-625 ms after it: 413
+timers in the phone's logs) arriving in that window is that newest
+frame, in the global mode (HD in Reading): the page goes out without
+its GC16 and can keep a ghost of the screen before it. Seen on the
+phone on Kindle reopened from Home (1.4.1 test 4: let go 523 and 527
+ms after the last FAST commit, both lost; 441-466 and 593-601 ms kept
+the GC16). Present in 1.3.0: the page turn hold is older than 1.4.1.
+
+As the sleep screen and the Reading exit already do with
+antiflicker_quiet_ms, a page that would be let go 430 to 660 ms after
+the last FAST or DU commit stays held until 660 ms after it: the
+recommit then comes while held (the composer commits it empty) or
+together with the release's one-shot, which wins. At most 230 ms
+longer, only for those pages (Kindle reopened from Home, a reader's
+menu closed). debug.sf.eink_motion.turn_recommit_guard=false turns it
+off.
+
+The hold's stillness now counts composites that move something (a new
+buffer or a layer change), not repaints: the composer's refresh for
+that recommit, inside a hold, made the page go out FAST and then again
+as a page 0.7 s later (test 4, 2 of 8 reopens held the full 600 ms
+"still moving").
+
+Simulator: the composer model lets a recommit replace a waiting
+one-shot (from the phone's logs); scenario kindle_reopen_recommit
+loses the GC16 on v130 and v141t4 and keeps it with this patch.
+---
+ .../DisplayHardware/EinkMotion.cpp            | 37 ++++++++++++++++++-
+ .../DisplayHardware/EinkMotion.h              |  7 ++++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+index 33a0f06..6b201e9 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.cpp
+@@ -177,6 +177,8 @@ void EinkMotion::reloadTunables() {
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.clean_hold_ms", 600));
+     c.cleanQuiet =
+             ms2ns(base::GetUintProperty<uint32_t>("debug.sf.eink_motion.clean_quiet_ms", 100));
++    c.turnRecommitGuard =
++            base::GetBoolProperty("debug.sf.eink_motion.turn_recommit_guard", true);
+     // The waveform a page is shown in when the page mode itself doesn't clear ghosts (HD): GC16
+     // (CLEAN), so every page of a book starts from a clean panel. 0 = in the page mode.
+     c.pageFlash = base::GetUintProperty<uint32_t>("debug.sf.eink_motion.page_flash", 0xb0);
+@@ -866,6 +868,7 @@ void EinkMotion::compositeLocked(const Frame& frame) {
+         mLastMotionFrame = now;
+     }
+     mLastFrame = now;
++    if (damage > 0.f || frame.layerChange) mLastMoved = now;
+     mImeVisible = imeVisible;
+     // SurfaceFlinger's e-ink render pass gives FAST frames the full pass while the keyboard is up
+     // (typing) and the cheap one otherwise (scrolling): debug.sf.eink.fast_full. In-process: it
+@@ -1115,7 +1118,11 @@ void EinkMotion::threadLoop() {
+         }
+         if (mFrozen && mFreezeForTurn) {
+             const nsecs_t now = systemTime();
+-            const nsecs_t quietAt = mLastFrame + mConfig.cleanQuiet;
++            // Still: no new buffer and no layer change for clean_quiet_ms. A repaint is no motion:
++            // the composer's anti-flicker refresh comes ~600 ms after the last FAST commit, inside
++            // many holds, and made the page go out FAST, then again as a page 0.7 s later (1.4.1
++            // test 4, Kindle reopened: 2 of 8, held the full 600 ms "still moving").
++            const nsecs_t quietAt = mLastMoved + mConfig.cleanQuiet;
+             const nsecs_t due = std::min(quietAt, mFreezeStart + mConfig.cleanHold);
+             if (modeSerial() != mTurnBaseSerial) {
+                 // Someone else wrote the mode during the hold (another app came to the front):
+@@ -1172,6 +1179,34 @@ void EinkMotion::threadLoop() {
+                 }
+                 mTurnChange = 1.f;
+             }
++            // A page's GC16 (pageWaveform) waits 120 ms in the composer's time window, which then
++            // commits the newest frame. The composer's anti-flicker recommit of the last FAST or
++            // DU commit before the hold (its timer fires 600-625 ms after it: 413 timers in the
++            // phone's logs) arriving in that window is that newest frame, in the global mode: the
++            // page goes out in HD without its GC16 (1.4.1 test 4, Kindle reopened from Home: let
++            // go 523 and 527 ms after the last FAST commit; 441-466 and 593-601 ms kept it; 1.3.0
++            // the same). As the sleep screen and the Reading exit do (antiflicker_quiet_ms), a
++            // page let go from 430 ms after that commit on stays held until 660 ms after it: the
++            // recommit comes while held (committed empty) or with the release's one-shot, which
++            // wins. At most 230 ms longer, only then. The recommit's own composite in the wait is
++            // a repaint, no motion; anything that moves is decided afresh.
++            if (!moving && mConfig.turnRecommitGuard && mConfig.pageFlash != 0 &&
++                mLastAntiFlickerFrame != 0 && isPageMode(mTurnBase) &&
++                !(mConfig.pageChange > 0.f && mPageShown && mTurnChange < mConfig.pageChange)) {
++                const nsecs_t since = now - mLastAntiFlickerFrame;
++                if (since >= ms2ns(430) && since < ms2ns(660)) {
++                    if (mTurnGuardLogged != mFreezeStart) {
++                        mTurnGuardLogged = mFreezeStart;
++                        ALOGI("page turn held %d ms: kept until the composer's recommit is past "
++                              "(%d ms after the last FAST or DU commit)",
++                              static_cast<int>(ns2ms(now - mFreezeStart)),
++                              static_cast<int>(ns2ms(since)));
++                    }
++                    mCondition.wait_for(lock, std::chrono::nanoseconds(
++                                                      mLastAntiFlickerFrame + ms2ns(660) - now));
++                    continue;
++                }
++            }
+             mFrozen = false;
+             mFreezeForTurn = false;
+             // The composer lost the damage of the frames it held back: the first picture after
+diff --git a/services/surfaceflinger/DisplayHardware/EinkMotion.h b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+index e7f35d7..c4b7c95 100644
+--- a/services/surfaceflinger/DisplayHardware/EinkMotion.h
++++ b/services/surfaceflinger/DisplayHardware/EinkMotion.h
+@@ -159,6 +159,9 @@ private:
+         // on for longer than the hold goes FAST.
+         nsecs_t cleanHold = 0;
+         nsecs_t cleanQuiet = 0;  // debug.sf.eink_motion.clean_quiet_ms
++        // A held page's GC16 is not let go into the composer's anti-flicker recommit
++        // (debug.sf.eink_motion.turn_recommit_guard, threadLoop).
++        bool turnRecommitGuard = true;
+         // The page mode only for pages: while the status bar is on screen (an e-reader's menu,
+         // library or settings, the notification shade), barsMode (FAST) instead; readers show
+         // their pages full screen (debug.sf.eink_motion.reading_bars, .reading_bars_mode).
+@@ -367,6 +370,10 @@ private:
+     uint32_t mTurnBase = 0;       // the page mode the held animation is shown in
+     uint32_t mTurnBaseSerial = 0; // global_refresh_mode's serial when the hold began
+     nsecs_t mTurnReleased = 0;    // when the last hold was let go
++    // The last composite that moved something: a new buffer or a layer change, not a repaint
++    // (the composer's anti-flicker refresh, ours). A held page turn is still when these stop.
++    nsecs_t mLastMoved = 0;
++    nsecs_t mTurnGuardLogged = 0; // the hold (its mFreezeStart) the recommit wait was logged for
+     float mTurnChange = 0.f;      // the held frames' measured change, summed (onComposed)
+     bool mComposePending = false; // onComposite came, its onComposed not yet
+     bool mPageShown = false;      // the panel's last whole picture went out as a page

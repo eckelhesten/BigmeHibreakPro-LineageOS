@@ -4,9 +4,15 @@
 package org.lineageos.hibreak.parts;
 
 import android.app.AlertDialog;
+import android.content.ContentResolver;
 import android.content.Context;
+import android.database.ContentObserver;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.service.quicksettings.Tile;
+import android.service.quicksettings.TileService;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.widget.LinearLayout;
@@ -15,26 +21,64 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 /** Opens a warmth slider in the quick settings panel. Long-press opens the settings page. */
-public class FrontLightWarmthTile extends SettingsObserverTile {
+public class FrontLightWarmthTile extends TileService {
+    /** While dragging, the setting (and with it both light channels) is written this often. */
+    private static final long WRITE_INTERVAL_MS = 80;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private ContentResolver mDeviceResolver;
     private boolean mDragging;
+    private boolean mListening;
     private AlertDialog mDialog;
-    private final WarmthThrottle mWarmth = new WarmthThrottle(handler(),
-            v -> Settings.System.putInt(deviceResolver(), Keys.FRONTLIGHT_WARMTH, v));
-
-    public FrontLightWarmthTile() {
-        super(Settings.System.getUriFor(Keys.FRONTLIGHT_WARMTH),
-                Settings.System.getUriFor(Keys.FRONTLIGHT_ENABLED));
-    }
+    private int mPending = -1;
+    private long mLastWrite;
+    private final Runnable mWritePending = this::writePending;
+    private final ContentObserver mObserver = new ContentObserver(mHandler) {
+        @Override
+        public void onChange(boolean selfChange) {
+            if (!mDragging) refresh();
+        }
+    };
 
     @Override
-    protected void onObservedSettingChanged() {
-        if (!mDragging) refresh();
+    public void onCreate() {
+        super.onCreate();
+        mDeviceResolver = SystemSettingsStore.deviceResolver(this);
+    }
+
+    private ContentResolver deviceResolver() {
+        if (mDeviceResolver == null) mDeviceResolver = SystemSettingsStore.deviceResolver(this);
+        return mDeviceResolver;
     }
 
     private int currentWarmth() {
         int w = Settings.System.getInt(deviceResolver(), Keys.FRONTLIGHT_WARMTH,
                 Keys.DEFAULT_WARMTH);
         return Math.max(0, Math.min(100, w));
+    }
+
+    @Override
+    public void onStartListening() {
+        if (!mListening) {
+            ContentResolver cr = deviceResolver();
+            cr.registerContentObserver(
+                    Settings.System.getUriFor(Keys.FRONTLIGHT_WARMTH), false, mObserver);
+            cr.registerContentObserver(
+                    Settings.System.getUriFor(Keys.FRONTLIGHT_ENABLED), false, mObserver);
+            mListening = true;
+        }
+        refresh();
+    }
+
+    @Override
+    public void onStopListening() {
+        unregisterObserver();
+    }
+
+    private void unregisterObserver() {
+        if (mListening) {
+            deviceResolver().unregisterContentObserver(mObserver);
+            mListening = false;
+        }
     }
 
     @Override
@@ -77,7 +121,14 @@ public class FrontLightWarmthTile extends SettingsObserverTile {
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (!fromUser) return;
                 label.setText(getString(R.string.warmth_value, progress));
-                mWarmth.schedule(progress);
+                mPending = progress;
+                long wait = mLastWrite + WRITE_INTERVAL_MS - SystemClock.uptimeMillis();
+                mHandler.removeCallbacks(mWritePending);
+                if (wait <= 0) {
+                    writePending();
+                } else {
+                    mHandler.postDelayed(mWritePending, wait);
+                }
             }
 
             @Override
@@ -87,7 +138,8 @@ public class FrontLightWarmthTile extends SettingsObserverTile {
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-                mWarmth.flush(); // the value where the finger let go
+                mHandler.removeCallbacks(mWritePending);
+                writePending(); // the value where the finger let go
                 mDragging = false;
                 refresh();
             }
@@ -102,7 +154,8 @@ public class FrontLightWarmthTile extends SettingsObserverTile {
         dialog.setOnDismissListener(d -> {
             if (mDialog != dialog) return;
             mDialog = null;
-            mWarmth.flush();
+            mHandler.removeCallbacks(mWritePending);
+            writePending();
             mDragging = false;
             refresh();
         });
@@ -111,19 +164,27 @@ public class FrontLightWarmthTile extends SettingsObserverTile {
         showDialog(dialog);
     }
 
+    private void writePending() {
+        if (mPending < 0) return;
+        Settings.System.putInt(deviceResolver(), Keys.FRONTLIGHT_WARMTH, mPending);
+        mPending = -1;
+        mLastWrite = SystemClock.uptimeMillis();
+    }
+
     @Override
     public void onDestroy() {
+        unregisterObserver();
         if (mDialog != null) {
             mDialog.dismiss();
             mDialog = null;
         }
-        mWarmth.flush();
+        mHandler.removeCallbacks(mWritePending);
+        writePending();
         mDragging = false;
         super.onDestroy();
     }
 
-    @Override
-    protected void refresh() {
+    private void refresh() {
         Tile tile = getQsTile();
         if (tile == null) return;
         boolean enabled = Settings.System.getInt(deviceResolver(),

@@ -1,0 +1,100 @@
+From 6f7158d3e8afe4f6871064ab2a62e7936985f4a8 Mon Sep 17 00:00:00 2001
+From: hibreak <build@localhost>
+Date: Mon, 14 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Dialer: keep the in-call screen on for calls not at the ear
+ on e-ink
+
+Dialer keeps the screen on only for video calls (VideoCallPresenter
+calls enableScreenTimeout(false)); a voice call times out like any
+other screen. With the sound on Bluetooth, the speaker or a wired
+headset the proximity sensor is off too, so after the screen timeout
+the phone went to sleep mid-call. On an LCD that blanks the screen; on
+an e-ink panel the sleep screen takes its place, so the call looked
+over and the hang-up button was gone until Power was pressed.
+
+With EinkUi.ENABLED, a call in progress (dialling or in call, not
+ringing) whose audio route is Bluetooth, speaker or wired headset adds
+FLAG_KEEP_SCREEN_ON to the in-call window, re-evaluated on every call
+list and audio route change. The flag only holds while the in-call
+screen is shown: on another app the timeout applies. At the ear the
+proximity sensor and the timeout behave as before, and Power still
+puts the phone to sleep.
+---
+ .../com/android/incallui/InCallPresenter.java | 34 ++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/java/com/android/incallui/InCallPresenter.java b/java/com/android/incallui/InCallPresenter.java
+index e3b4904..dbda9ca 100644
+--- a/java/com/android/incallui/InCallPresenter.java
++++ b/java/com/android/incallui/InCallPresenter.java
+@@ -48,6 +48,7 @@ import androidx.annotation.Nullable;
+ import com.android.contacts.common.compat.CallCompat;
+ import com.android.dialer.R;
+ import com.android.dialer.common.Assert;
++import com.android.dialer.common.EinkUi;
+ import com.android.dialer.common.LogUtil;
+ import com.android.dialer.common.concurrent.DialerExecutorComponent;
+ import com.android.dialer.postcall.PostCall;
+@@ -670,6 +671,10 @@ public class InCallPresenter implements CallList.Listener, AudioModeProvider.Aud
+       inCallActivity.dismissKeyguard(hasCall);
+     }
+ 
++    if (EinkUi.ENABLED && inCallActivity != null) {
++      applyScreenTimeout();
++    }
++
+     Trace.endSection();
+   }
+ 
+@@ -1571,13 +1576,37 @@ public class InCallPresenter implements CallList.Listener, AudioModeProvider.Aud
+     }
+ 
+     final Window window = inCallActivity.getWindow();
+-    if (screenTimeoutEnabled) {
++    if (screenTimeoutEnabled && !einkCallKeepsScreenOn()) {
+       window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+     } else {
+       window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+     }
+   }
+ 
++  /**
++   * E-ink: a call in progress whose sound isn't at the ear (Bluetooth, speaker, wired headset: the
++   * routes where the proximity sensor is off) keeps the in-call screen on while it is shown. Going
++   * to sleep puts the sleep screen over everything, so a screen timeout mid-call replaced the call
++   * with what looks like a phone at rest. At the ear the proximity sensor and the timeout work as
++   * before, and Power still puts the phone to sleep.
++   */
++  private boolean einkCallKeepsScreenOn() {
++    if (!EinkUi.ENABLED || callList == null) {
++      return false;
++    }
++    final boolean offhook =
++        inCallState == InCallState.PENDING_OUTGOING
++            || inCallState == InCallState.OUTGOING
++            || (inCallState == InCallState.INCALL && callList.hasLiveCall());
++    if (!offhook) {
++      return false;
++    }
++    final int route = AudioModeProvider.getInstance().getAudioState().getRoute();
++    return route == CallAudioState.ROUTE_BLUETOOTH
++        || route == CallAudioState.ROUTE_SPEAKER
++        || route == CallAudioState.ROUTE_WIRED_HEADSET;
++  }
++
+   /**
+    * Hides or shows the conference manager fragment.
+    *
+@@ -1668,6 +1697,9 @@ public class InCallPresenter implements CallList.Listener, AudioModeProvider.Aud
+     if (statusBarNotifier != null) {
+       statusBarNotifier.updateNotification();
+     }
++    if (EinkUi.ENABLED && inCallActivity != null) {
++      applyScreenTimeout();
++    }
+   }
+ 
+   /** All the main states of InCallActivity. */
+-- 
+2.50.1 (Apple Git-155)
+

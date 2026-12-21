@@ -73,7 +73,7 @@ fetch_dir() { # remote dir, zip path in it, log dir -> $OUT_DIR/<zip name>/
   ls -la "$dest"
 }
 
-flavors=$(r "find /srv/dist -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort" || true)
+flavors=$(r "ls /srv/dist 2>/dev/null" || true)
 if [ -n "$flavors" ]; then
   for f in $flavors; do
     zip=$(r "ls -t /srv/dist/$f/lineage-*-hibreakpro.zip 2>/dev/null | head -1" || true)
@@ -84,8 +84,4 @@ else
   zip=$(r "ls -t $P/lineage-*-hibreakpro.zip 2>/dev/null | head -1" || true)
   [ -n "$zip" ] || { echo "no OTA zip found on $H:$P" >&2; exit 1; }
   fetch_dir "$P" "$zip" /srv
-fi
-if r "[ -f /srv/flavours-check.log ]"; then
-  mkdir -p "${OUT_DIR:-out}"
-  ssh -n "${SSH_ARR[@]}" "$H" "cat /srv/flavours-check.log" > "${OUT_DIR:-out}/flavours-check.log"
 fi

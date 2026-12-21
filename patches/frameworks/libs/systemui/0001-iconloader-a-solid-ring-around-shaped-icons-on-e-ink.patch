@@ -1,4 +1,4 @@
-From c116c38b817ba69a0cddba892e806decd2043fcf Mon Sep 17 00:00:00 2001
+From ddbf2d81dc75cc466c2281f2e67da61c7789ff84 Mon Sep 17 00:00:00 2001
 From: hibreak <hibreak@localhost>
 Date: Sat, 14 Nov 2026 19:46:09 +0100
 Subject: [PATCH] iconloader: a solid ring around shaped icons on e-ink
@@ -12,10 +12,10 @@ Change-Id: I4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70
 ---
  .../com/android/launcher3/icons/BitmapInfo.kt |   4 +
  .../launcher3/icons/ClockDrawableWrapper.kt   |   2 +-
- .../launcher3/icons/FastBitmapDrawable.kt     |  11 ++
- .../icons/FastBitmapDrawableDelegate.kt       | 169 +++++++++++++++++-
+ .../launcher3/icons/FastBitmapDrawable.kt     |   8 +
+ .../icons/FastBitmapDrawableDelegate.kt       | 157 +++++++++++++++++-
  .../icons/mono/ThemedIconDelegate.kt          |  10 +-
- 5 files changed, 189 insertions(+), 7 deletions(-)
+ 5 files changed, 174 insertions(+), 7 deletions(-)
 
 diff --git a/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt b/iconloaderlib/src/com/android/launcher3/icons/BitmapInfo.kt
 index d6489b8..a5628d8 100644
@@ -53,7 +53,7 @@ index 6af97b7..d6b0d22 100644
              // prepare and draw the foreground
              animInfo.applyTime(time, foreground)
 diff --git a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
-index 63cc78c..8672439 100644
+index 63cc78c..61f71c2 100644
 --- a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
 +++ b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawable.kt
 @@ -49,6 +49,8 @@ constructor(
@@ -65,17 +65,7 @@ index 63cc78c..8672439 100644
  ) : Drawable(), Callback {
  
      @JvmOverloads constructor(b: Bitmap, iconColor: Int = 0) : this(BitmapInfo.of(b, iconColor))
-@@ -80,6 +82,9 @@ constructor(
- 
-     private var paintAlpha = 255
-     private var paintFilter: ColorFilter? = null
-+    internal var einkRingFilterColor: Int = 0
-+    internal var einkRingHostFilter: ColorFilter? = null
-+    internal var einkRingMultipliedFilter: ColorFilter? = null
- 
-     init {
-         badge?.callback = this
-@@ -245,6 +250,8 @@ constructor(
+@@ -245,6 +247,8 @@ constructor(
              disabledAlpha,
              delegateFactory,
              level,
@@ -84,7 +74,7 @@ index 63cc78c..8672439 100644
          )
  
      // Returns if the FastBitmapDrawable contains a badge.
-@@ -275,6 +282,8 @@ constructor(
+@@ -275,6 +279,8 @@ constructor(
          val disabledAlpha: Float,
          val delegateFactory: DelegateFactory,
          val level: Int,
@@ -93,7 +83,7 @@ index 63cc78c..8672439 100644
      ) : ConstantState() {
  
          override fun newDrawable() =
-@@ -285,6 +294,8 @@ constructor(
+@@ -285,6 +291,8 @@ constructor(
                      creationFlags = creationFlags,
                      badge = badgeConstantState?.newDrawable(),
                      disabledAlpha = disabledAlpha,
@@ -103,7 +93,7 @@ index 63cc78c..8672439 100644
                  .apply {
                      isDisabled = this@FastBitmapConstantState.isDisabled
 diff --git a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
-index 563d5b9..8edc811 100644
+index 563d5b9..a68f126 100644
 --- a/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
 +++ b/iconloaderlib/src/com/android/launcher3/icons/FastBitmapDrawableDelegate.kt
 @@ -16,17 +16,28 @@
@@ -166,7 +156,7 @@ index 563d5b9..8edc811 100644
              else SimpleDrawableDelegate
      }
  
-@@ -128,13 +143,159 @@ interface FastBitmapDrawableDelegate {
+@@ -128,13 +143,147 @@ interface FastBitmapDrawableDelegate {
              iconShape: IconShape,
              paint: Paint,
              shader: Shader?,
@@ -219,20 +209,8 @@ index 563d5b9..8edc811 100644
 +            ringPaint.colorFilter =
 +                if (hostFilter == null) {
 +                    if (ringColor == Color.WHITE) WHITE_RING_FILTER else BLACK_RING_FILTER
-+                } else if (
-+                    host != null &&
-+                        host.einkRingFilterColor == ringColor &&
-+                        host.einkRingHostFilter === hostFilter
-+                ) {
-+                    host.einkRingMultipliedFilter
 +                } else {
-+                    getColorMultipliedFilter(ringColor, hostFilter).also {
-+                        if (host != null) {
-+                            host.einkRingFilterColor = ringColor
-+                            host.einkRingHostFilter = hostFilter
-+                            host.einkRingMultipliedFilter = it
-+                        }
-+                    }
++                    getColorMultipliedFilter(ringColor, hostFilter)
 +                }
 +            drawBitmap(mask, null, bounds, ringPaint)
 +            ringPaint.colorFilter = null

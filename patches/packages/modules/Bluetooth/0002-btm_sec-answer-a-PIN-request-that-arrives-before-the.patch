@@ -1,0 +1,71 @@
+From 8d43400a4e1d0536959cab0bb1b6f124858ddb63 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 17:04:03 +0100
+Subject: [PATCH] btm_sec: answer a PIN request that arrives before the
+ connection completes
+
+Devices in security mode 3 (older car kits and Bluetooth modules)
+authenticate while the ACL link is being set up, so the controller's PIN
+Code Request arrives before Connection Complete. When the phone started
+the bond, BTM_PINCodeReply() took the missing handle to mean that the PIN
+had been pre-fetched before connecting: it stored the PIN, enabled
+authentication, tried to connect again and waited for a second request.
+The controller never repeats it, so no PIN Code Request Reply was sent
+and pairing failed as "incorrect PIN or passkey" for any PIN.
+
+Remember that the controller has asked for the PIN and, if so, reply at
+once. BTM_PAIR_FLAGS_PIN_REQD is not used for this because a name that
+arrives during a real pre-fetch also sets it.
+
+Seen on the HiBreak Pro with an older car Bluetooth module. Cause identified
+in https://github.com/LineageOS/issues/issues/777
+---
+ system/stack/btm/btm_sec.cc   | 7 ++++++-
+ system/stack/btm/btm_sec_cb.h | 1 +
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/system/stack/btm/btm_sec.cc b/system/stack/btm/btm_sec.cc
+index 9626c05..31e85d3 100644
+--- a/system/stack/btm/btm_sec.cc
++++ b/system/stack/btm/btm_sec.cc
+@@ -421,8 +421,11 @@ void BTM_PINCodeReply(const RawAddress& bd_addr, tBTM_STATUS res, uint8_t pin_le
+     p_dev_rec->sec_rec.sec_flags |= BTM_SEC_16_DIGIT_PIN_AUTHED;
+   }
+ 
++  /* A device in security mode 3 asks for the PIN before the connection completes, so there is no
++   * handle yet. That request has to be answered now: it is not repeated. */
+   if ((btm_sec_cb.pairing_flags & BTM_PAIR_FLAGS_WE_STARTED_DD) &&
+-      (p_dev_rec->hci_handle == HCI_INVALID_HANDLE) && (!btm_sec_cb.security_mode_changed)) {
++      !btm_sec_cb.pin_requested_by_controller && (p_dev_rec->hci_handle == HCI_INVALID_HANDLE) &&
++      (!btm_sec_cb.security_mode_changed)) {
+     /* This is start of the dedicated bonding if local device is 2.0 */
+     btm_sec_cb.pin_code_len = pin_len;
+     memcpy(btm_sec_cb.pin_code, p_pin, pin_len);
+@@ -4461,6 +4464,7 @@ void btm_sec_pin_code_request(const RawAddress p_bda) {
+     btsnd_hcic_pin_code_neg_reply(p_bda);
+   } else {
+     /* Notify upper layer of PIN request and start expiration timer */
++    btm_sec_cb.pin_requested_by_controller = true;
+     btm_sec_cb.change_pairing_state(BTM_PAIR_STATE_WAIT_LOCAL_PIN);
+     /* Pin code request can not come at the same time as connection request */
+     p_cb->connecting_bda = p_bda;
+@@ -4844,6 +4848,7 @@ void tBTM_SEC_CB::change_pairing_state(tBTM_PAIRING_STATE new_state) {
+ 
+     pairing_flags = 0;
+     pin_code_len = 0;
++    pin_requested_by_controller = false;
+ 
+     /* Make sure the the lcb shows we are not bonding */
+     l2cu_update_lcb_4_bonding(link_spec.addrt.bda, false);
+diff --git a/system/stack/btm/btm_sec_cb.h b/system/stack/btm/btm_sec_cb.h
+index 6c0ebe6..9c5d06f 100644
+--- a/system/stack/btm/btm_sec_cb.h
++++ b/system/stack/btm/btm_sec_cb.h
+@@ -59,6 +59,7 @@ public:
+   bool pairing_disabled{false};
+   bool security_mode_changed{false}; /* mode changed during bonding */
+   bool pin_type_changed{false};      /* pin type changed during bonding */
++  bool pin_requested_by_controller{false}; /* HCI PIN Code Request received during bonding */
+   bool l2c_service_access_pending{false}; /* If an L2CAP service access request is pending */
+ 
+   uint8_t pin_code_len{0};                               /* for legacy devices */
